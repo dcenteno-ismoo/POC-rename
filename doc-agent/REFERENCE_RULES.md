@@ -1,6 +1,35 @@
 # Document reference rules
 
-Edit `reference-rules.json`. Each rule defines a stable ID, category aliases,
+Open **Rules Builder** at `/rules` to edit, add, remove, and test rules with
+sample document text. **Test sample** uses the edits shown in the builder.
+**Save rules** writes them to `reference-rules.json`. If document access tokens
+are configured, unlock Documents before opening the builder.
+
+In **Renamer**, expand a failed file and select **Map failed entry**. The Rules
+Builder opens in a new tab with the failure reason and available extracted text.
+Choose an existing rule or add one, highlight text from the sample, and select
+**Add as heading** or **Add as reference label**. Test and save the rule, then
+process the file again to apply it. Files without extracted text need a pasted
+sample.
+
+Each category can set a **Filename template**. Use **Insert variable** to add
+fields such as `{type}`, `{reference}`, `{supplier}`, `{project_number}`, or
+`{date:YYYYMMDD}`. The `{company}` and `{code}` variables use the client lookup
+sheet. A blank template uses the existing client-code and date naming format.
+The real file extension is appended automatically, or you can end the template
+with `.{ext}`. Characters such as spaces and slashes in field values become
+underscores.
+
+For invoices, `{po_number}` reads the invoice's printed PO identifier.
+Variables such as `{po.project_number}` and `{po.supplier}` require exactly one
+matching purchase order indexed in **Documents**. For example,
+`{po.project_number}_{type}_{date:YYYYMMDD}_{reference}.{ext}` combines
+the indexed PO project number with the invoice's own type, date, and reference.
+Search uses exact, case-insensitive PO identifiers and preserves leading zeros.
+Preview shows the source of each variable. Missing or conflicting values send
+the file to review when you proceed with renaming.
+
+Each rule defines a stable ID, category aliases,
 exact document headings, primary labels and standalone code prefixes. The file
 is read on each extraction; no restart is needed for JSON changes. Override its
 location with `DOCAGENT_REFERENCE_RULES` when needed.
@@ -17,7 +46,8 @@ location with `DOCAGENT_REFERENCE_RULES` when needed.
 | Mixed | Rules applied to each identified segment independently | Separate segment references |
 | Unknown | No automatic reference assignment | null |
 
-Labels accept suffixes `No.`, `Number`, `#`, `Ref.`, `Reference` or `ID`,
+Labels can be followed directly by `:`, `=`, or `|`. They also accept suffixes
+`No.`, `Number`, `#`, `Ref.`, `Reference` or `ID`,
 case-insensitively, with common separators. A value may follow on the same line,
 in the adjacent spreadsheet row field, or on the immediately following line in
 the same supplied source region. Another colon/pipe field is not crossed.

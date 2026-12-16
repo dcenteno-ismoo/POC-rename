@@ -32,12 +32,12 @@ class Category:
     also: list[str] = field(default_factory=list)    # other categories whose words also appear
 
 
-def find_category(lines: list[str]) -> Category | None:
+def find_category(lines: list[str], configured=None) -> Category | None:
     from .references import heading_category
-    heading=heading_category(lines)
+    heading=heading_category(lines, configured)
     if heading:
         name,index,text=heading
-        return Category(name,text,text,index)
+        return Category(name=name, keyword=text, line_no=index, evidence=text)
     first: dict[str, tuple[int, int, str]] = {}       # category -> (line, column, line text)
     for i, ln in enumerate(lines):
         for name, _kw, rx in RULES:

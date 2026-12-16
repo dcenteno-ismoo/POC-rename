@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rules Builder</title>
+  <rich-assets>
+  <style>
+    .rule-layout { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 1rem; }
+    .rule-panel { border: 1px solid #cbd5e1; border-radius: .65rem; padding: 1rem; }
+    .rule-panel label { display: block; margin: .75rem 0; }
+    .rule-panel input, .rule-panel textarea, .rule-panel select { display: block; width: 100%; box-sizing: border-box; font: inherit; margin-top: .25rem; }
+    .rule-panel textarea { resize: vertical; }
+    .rule-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .rule-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+  </style>
+</head>
+<body>
+<rich-shell></rich-shell>
+<main class="rule-layout">
+  <section class="rule-panel">
+    <h2>Document rules</h2>
+    <p id="rule-status" role="status"></p>
+    <fieldset id="rule-controls" disabled>
+      <label>Choose a rule <select id="rule-choice"></select></label>
+      <label>Rule ID <input id="id" maxlength="80" placeholder="delivery.reference"></label>
+      <label>Category <input id="category" maxlength="120" placeholder="Delivery Receipt"></label>
+      <p>Enter one value per line in each list.</p>
+      <label>Category aliases <textarea id="aliases" rows="2"></textarea></label>
+      <label>Exact document headings <textarea id="headings" rows="3"></textarea></label>
+      <label>Reference labels <textarea id="labels" rows="3"></textarea></label>
+      <label>Standalone code prefixes <textarea id="prefixes" rows="2"></textarea></label>
+      <label>Filename template <input id="filename_template" maxlength="240" placeholder="{reference}_{date:YYYYMMDD}.{ext}"></label>
+      <p>Leave blank to keep the default name. Each variable in the template needs a value.</p>
+      <label>Filename variable <select id="filename-variable"></select></label>
+      <button id="insert-variable" type="button">Insert variable</button>
+      <div class="rule-actions">
+        <button id="add-rule" type="button">Add rule</button>
+        <button id="remove-rule" type="button">Remove rule</button>
+        <button id="save-rules" type="button">Save rules</button>
+      </div>
+    </fieldset>
+  </section>
+  <section class="rule-panel">
+    <h2>Test rules</h2>
+    <div id="failed-entry" hidden>
+      <p id="failed-entry-name"></p>
+      <p id="failed-entry-reason"></p>
+      <p id="mapping-help">Choose a rule or add a new one. Select the full heading or just the reference label in the sample, then add it to the rule.</p>
+      <fieldset id="mapping-controls" disabled>
+        <legend>Map selected text</legend>
+        <div class="rule-actions">
+          <button id="map-heading" type="button">Add as heading</button>
+          <button id="map-label" type="button">Add as reference label</button>
+        </div>
+      </fieldset>
+      <p id="mapping-status" role="status"></p>
+    </div>
+    <p>The test uses your current edits. Paste a heading to detect the category or test the selected category directly.</p>
+    <label>Sample document text <textarea id="sample" rows="10" maxlength="20000" placeholder="PURCHASE ORDER&#10;PO No.: 000482"></textarea></label>
+    <label>Sample file extension <input id="sample-extension" value="pdf" maxlength="10"></label>
+    <label><input id="use-selected" type="checkbox" style="display:inline;width:auto"> Use selected category</label>
+    <button id="preview-rule" type="button" disabled>Test sample</button>
+    <pre id="rule-result" role="status"></pre>
+  </section>
+</main>
+<script>
+  const element = id => document.getElementById(id);
+  const lists = ['aliases', 'headings', 'labels', 'prefixes'];
+  const fields = ['id', 'category', 'filename_template', ...lists];
+  const localVariables = ['company', 'code', 'type', 'date:YYYYMMDD', 'date:MMDDYYYY', 'date:YYYY-MM-DD',
+    'reference', 'supplier', 'buyer', 'project_number', 'project_name', 'ext'];
+  const linkedVariables = ['po_number', 'po.reference', 'po.date:YYYYMMDD', 'po.project_number',
+    'po.project_name', 'po.supplier', 'po.buyer'];
+  let rules = [], revision = '', selected = 0;
+
+  function loadFailedEntry() {
+    if (new URLSearchParams(location.search).get('from') !== 'renamer') return null;
+    const key = 'rich.failed-rule-entry';
+    try {
+      const entry = JSON.parse(sessionStorage.getItem(key));
+      sessionStorage.removeItem(key);
+      window.opener = null;
+      if (!entry) return null;
+      element('failed-entry').hidden = false;
+      element('failed-entry-name').textContent = entry.name;
+      element('failed-entry-reason').textContent = entry.reason;
+      element('sample').value = entry.sample;
+      const extension = entry.extension || (entry.name.includes('.') ? entry.name.split('.').pop().toLowerCase() : '');
+      if (/^[a-z0-9]{1,10}$/.test(extension)) element('sample-extension').value = extension;
+      if (!entry.sample) {
+        element('mapping-status').textContent = 'No text was extracted. Paste a sample to map a rule.';
+      }
+      return entry;
+    } catch (error) {
+      element('rule-result').textContent = 'Could not load the failed entry. Paste a sample to continue.';
+      return null;
+    }
+  }
+
+  const failedEntry = loadFailedEntry();
+
+  function mapSelection(field) {
+    const sample = element('sample');
+    const value = sample.value.slice(sample.selectionStart, sample.selectionEnd).trim();
+    const status = element('mapping-status');
+    if (!value || value.length > 120 || /[\r\n]/.test(value)) {
+      status.textContent = 'Select text from a single line, up to 120 characters.';
+      return;
+    }
+    const values = rules[selected][field];
+    const normalized = field === 'headings' ? value.replace(/:+$/, '').trim().replace(/\s+/g, ' ') : value;
+    if (!normalized || values.some(existing => existing.toLowerCase() === normalized.toLowerCase())) {
+      status.textContent = normalized ? 'This value is already in the selected rule.' : 'Select a heading with text.';
+      return;
+    }
+    values.push(normalized);
+    element(field).value = values.join('\n');
+    element('rule-status').textContent = 'Unsaved changes';
+    status.textContent = 'Added to ' + (rules[selected].category || 'the new rule') + '. Test the sample, then save.';
+  }
+
+  element('map-heading').onclick = () => mapSelection('headings');
+  element('map-label').onclick = () => mapSelection('labels');
+
+  function showFilenameVariables() {
+    const variables = rules[selected].category === 'Invoice' ? [...localVariables, ...linkedVariables] : localVariables;
+    element('filename-variable').replaceChildren(...variables.map(variable => new Option('{' + variable + '}', variable)));
+  }
+
+  element('insert-variable').onclick = () => {
+    const input = element('filename_template');
+    input.setRangeText('{' + element('filename-variable').value + '}', input.selectionStart, input.selectionEnd, 'end');
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+  };
+
+  function displayRule() {
+    element('rule-choice').replaceChildren(...rules.map((rule, index) =>
+      new Option(rule.category || 'New rule', index, false, index === selected)));
+    for (const field of fields) {
+      const value = rules[selected][field];
+      element(field).value = Array.isArray(value) ? value.join('\n') : value ?? '';
+    }
+    showFilenameVariables();
+    element('remove-rule').disabled = rules.length === 1;
+  }
+
+  for (const field of fields) {
+    element(field).addEventListener('input', event => {
+      const value = event.target.value;
+      rules[selected][field] = lists.includes(field) ? value.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : value.trim();
+      if (field === 'category') {
+        element('rule-choice').options[selected].text = value.trim() || 'New rule';
+        showFilenameVariables();
+      }
+      element('rule-status').textContent = 'Unsaved changes';
+    });
+  }
+
+  async function request(url, method = 'GET', payload) {
+    const response = await fetch(url, {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+    if (!response.ok) {
+      const {detail} = await response.json().catch(() => ({}));
+      throw new Error(Array.isArray(detail) ? detail.map(error => error.loc.slice(1).join(' / ') + ' — ' + error.msg).join('\n') : detail || 'Request failed');
+    }
+    return response.json();
+  }
+
+  element('rule-choice').onchange = event => { selected = Number(event.target.value); displayRule(); };
+  element('add-rule').onclick = () => {
+    rules.push({id: '', category: '', aliases: [], headings: [], labels: [], prefixes: []});
+    selected = rules.length - 1;
+    displayRule();
+    element('id').focus();
+    element('rule-status').textContent = 'Unsaved changes';
+  };
+  element('remove-rule').onclick = () => {
+    rules.splice(selected, 1);
+    selected = Math.min(selected, rules.length - 1);
+    displayRule();
+    element('rule-status').textContent = 'Unsaved changes';
+  };
+  element('save-rules').onclick = async () => {
+    element('rule-controls').disabled = true;
+    element('mapping-controls').disabled = true;
+    try {
+      ({rules, revision} = await request('/api/rules', 'PUT', {rules, revision}));
+      displayRule();
+      element('rule-status').textContent = 'Saved. New extractions will use these rules.';
+    } catch (error) {
+      element('rule-status').textContent = error.message;
+    } finally {
+      element('rule-controls').disabled = false;
+      element('mapping-controls').disabled = !failedEntry;
+    }
+  };
+  element('preview-rule').onclick = async () => {
+    const result = element('rule-result');
+    result.textContent = 'Testing…';
+    element('preview-rule').disabled = true;
+    try {
+      const preview = await request('/api/rules/preview', 'POST', {
+        rules, text: element('sample').value, extension: element('sample-extension').value.trim().toLowerCase(),
+        category: element('use-selected').checked ? rules[selected].category : ''
+      });
+      const matches = preview.references.map(reference =>
+        [reference.raw, reference.evidence[0].excerpt, ...reference.flags].join('\n'));
+      const filename = preview.filename ? ['Filename: ' + preview.filename,
+        ...Object.entries(preview.filename_values).map(([key, item]) => '{' + key + '}: ' + item.value + ' (' + item.source + ')')].join('\n')
+        : preview.filename_error ? 'Filename needs review: ' + preview.filename_error : '';
+      result.textContent = [preview.category, preview.evidence, filename, ...matches, matches.length ? '' : 'No reference found.'].filter(Boolean).join('\n\n');
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      element('preview-rule').disabled = false;
+    }
+  };
+  request('/api/rules').then(data => {
+    ({rules, revision} = data);
+    if (failedEntry?.category) {
+      const match = rules.findIndex(rule => rule.category === failedEntry.category || rule.aliases.includes(failedEntry.category));
+      if (match >= 0) selected = match;
+    }
+    displayRule();
+    element('rule-controls').disabled = false;
+    element('mapping-controls').disabled = !failedEntry;
+    element('preview-rule').disabled = false;
+  }).catch(error => { element('rule-status').textContent = error.message; });
+</script>
+</body>
+</html>

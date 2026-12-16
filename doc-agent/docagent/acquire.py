@@ -9,6 +9,7 @@ import re
 import hashlib
 import json
 import uuid
+from zipfile import BadZipFile
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -18,10 +19,15 @@ from pathlib import Path
 
 import pymupdf
 from PIL import Image
+from lxml.etree import XMLSyntaxError
 
 from . import config
 from .detect import Detected
 from .ocr import ocr_image
+
+
+class CorruptedDocument(ValueError):
+    """A supported document has invalid or incomplete file data."""
 
 
 @dataclass
@@ -264,10 +270,16 @@ def _to_pdf_with_libreoffice(path: Path, workdir: Path) -> Path:
 def _pdf(path: Path, rec: Record) -> None:
     # Reject clearly truncated files before passing them to the native parser.
     with path.open('rb') as probe:
-        if probe.read(5)!=b'%PDF-':raise ValueError('Invalid PDF header')
+        if probe.read(5)!=b'%PDF-':raise CorruptedDocument('Invalid PDF header')
         probe.seek(0,2);size=probe.tell();probe.seek(max(0,size-16384))
-        if b'%%EOF' not in probe.read():raise ValueError('PDF is incomplete or corrupted (missing end-of-file marker)')
-    with pymupdf.open(str(path)) as doc:
+        if b'%%EOF' not in probe.read():raise CorruptedDocument('PDF is incomplete or corrupted (missing end-of-file marker)')
+    try:
+        document = pymupdf.open(str(path))
+    except pymupdf.FileDataError as exc:
+        raise CorruptedDocument('PDF data could not be opened') from exc
+    with document as doc:
+        if doc.needs_pass:
+            raise ValueError('PDF requires a password')
         for page in doc:
             text = page.get_text("text", sort=True)
             if len(text.strip()) > config.PDF_TEXT_MIN_CHARS:
@@ -328,15 +340,29 @@ def _acquire(path: Path, det: Detected) -> Record:
     if det.path == "A":
         _path_a(path, det.ext, rec)
     elif det.path == "B":
-        {"docx": _docx, "xlsx": _xlsx, "pptx": _pptx}[det.ext](path, rec)
+        from docx.opc.exceptions import PackageNotFoundError as WordPackageNotFound
+        from pptx.exc import PackageNotFoundError as PowerPointPackageNotFound
+        try:
+            {"docx": _docx, "xlsx": _xlsx, "pptx": _pptx}[det.ext](path, rec)
+        except (BadZipFile, WordPackageNotFound, PowerPointPackageNotFound, KeyError, XMLSyntaxError) as exc:
+            raise CorruptedDocument(f'Invalid or incomplete {det.ext.upper()} package') from exc
     elif det.path == "C":
         with tempfile.TemporaryDirectory(dir=config.WORK_DIR) as td:
             pdf = _to_pdf_with_libreoffice(path, Path(td))
-            _pdf(pdf, rec)
+            try:
+                _pdf(pdf, rec)
+            except CorruptedDocument as exc:
+                raise ValueError('LibreOffice generated an invalid PDF') from exc
     elif det.path == "D":
         _pdf(path, rec)
     elif det.path == "E":
-        _image(_open_image(path), rec)
+        try:
+            image = _open_image(path)
+        except OSError as exc:
+            if exc.errno is not None:
+                raise
+            raise CorruptedDocument('Invalid or incomplete image data') from exc
+        _image(image, rec)
     else:
         raise ValueError(f"unsupported file type: .{det.ext}")
     return rec

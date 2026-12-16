@@ -1,0 +1,59 @@
+Project RICH doc-agent for Windows x64
+
+1. Run DocAgent-Setup-x64.exe on the destination PC. Choose a program folder
+   and a separate local data folder. Both paths can contain spaces.
+2. Open doc-agent from the Project RICH doc-agent Start menu folder. The app
+   opens at http://127.0.0.1:8000. Keep the console open while using the app.
+   To stop it, press Ctrl+C in that console.
+3. Open Data Folder from the same Start menu group. Add your lookup.xlsx here
+   for renaming. Use a header row with Company and Code, with one client per row.
+   The app creates work, out, and review in this folder. The program folder's
+   app\demo-training-samples contains synthetic documents for trying the app.
+
+Windows 10 (1809 or newer) or Windows 11, x64
+
+Setup includes Python, document processing packages, and OCR models. It runs
+offline. It asks for administrator approval if the PC needs the bundled
+Microsoft Visual C++ runtime. If port 8000 is already in use, stop the other
+app or specify another port from PowerShell in the program folder:
+
+    & .\runtime\python.exe .\app\launch.py --port 8001
+
+Project Sources and Documents
+
+The first launch creates settings.json in the data folder with unique access
+tokens. Open the file in Notepad. Use DOCAGENT_DOCUMENTS_TOKEN to unlock
+Documents and DOCAGENT_SOURCES_ADMIN_TOKEN to manage Sources. Keep these
+tokens private.
+
+To enable source scanning, edit DOCAGENT_SOURCE_ROOTS to list folders this
+Windows account can read. Use absolute paths. Forward slashes work for local
+paths. Double each backslash when writing Windows paths in JSON. For example:
+
+    "DOCAGENT_SOURCE_ROOTS": ["D:/Client Projects/Incoming", "\\\\NAS\\Engineering"]
+
+Save the JSON file, restart doc-agent, and register the desired folder in
+Sources. Register the new path if a source folder was moved or renamed.
+
+Optional tools
+
+For local AI, install Ollama on the destination PC and run:
+
+    ollama pull qwen2.5:3b
+
+With Ollama running, set these values in settings.json and restart doc-agent:
+
+    "DOCAGENT_AI_URL": "http://127.0.0.1:11434/v1/chat/completions",
+    "DOCAGENT_AI_MODEL": "qwen2.5:3b"
+
+Install LibreOffice to process legacy Office formats that require conversion.
+If it is installed in a custom folder, set DOCAGENT_SOFFICE to the full path
+to soffice.exe in settings.json, then restart doc-agent.
+
+Upgrades and transfers
+
+Stop doc-agent before upgrading, uninstalling, or copying app data. To
+preserve your settings, edited rules, and document history during an upgrade,
+select your existing data folder. Uninstalling keeps the data folder.
+For a fresh PC, copy lookup.xlsx if you need the same client codes. Set up
+the source paths for the new PC through settings.json and the Sources page.

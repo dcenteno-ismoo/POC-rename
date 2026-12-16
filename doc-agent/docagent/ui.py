@@ -11,7 +11,8 @@ PAGES={
  'library':('library.html','Upload & Review','Upload documents, monitor processing, and review extracted information.'),
  'training':('training.html','AI Training','Review examples and manage the documents saved to Assistant context.'),
  'assistant':('assistant-chat.html','AI Assistant','Ask questions, follow up, and inspect supporting document references.')}
-NAV=[('documents','/documents'),('sources','/sources'),('assistant','/assistant'),('renamer','/')]
+PAGES['rules'] = ('rules.html', 'Rules Builder', 'Edit document headings and reference rules, then test them on sample text.')
+NAV=[('documents','/documents'),('sources','/sources'),('assistant','/assistant'),('renamer','/'),('rules','/rules')]
 
 
 def render_page(page):

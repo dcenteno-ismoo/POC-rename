@@ -23,14 +23,18 @@ def apply_references(output, sources):
     return output
 
 
+def rules_path():
+    return Path(os.environ.get('DOCAGENT_REFERENCE_RULES', Path(__file__).resolve().parents[1] / 'reference-rules.json'))
+
+
 def rules():
-    path=Path(os.environ.get('DOCAGENT_REFERENCE_RULES',Path(__file__).resolve().parents[1]/'reference-rules.json'))
-    return json.loads(path.read_text('utf-8'))
+    return json.loads(rules_path().read_text('utf-8'))
 
 
-def heading_category(lines):
+def heading_category(lines, configured=None):
     matches=[]
-    configured=rules()['rules']
+    if configured is None:
+        configured=rules()['rules']
     for index,line in enumerate(lines):
         title=' '.join(line.strip(' :\t').upper().split())
         for rule in configured:
@@ -39,16 +43,18 @@ def heading_category(lines):
     return matches[0] if matches else None
 
 
-def find_references(sources,category):
-    rule=next((r for r in rules()['rules'] if category==r['category'] or category in r['aliases']),None)
+def find_references(sources,category,configured=None):
+    if configured is None:
+        configured=rules()['rules']
+    rule=next((r for r in configured if category==r['category'] or category in r['aliases']),None)
     if rule is None:return []
     labels='|'.join(re.escape(v) for v in sorted(rule['labels'],key=len,reverse=True))
-    pattern=re.compile(r'^\s*(?:'+labels+r')\s*(?:number|no\.?|#|ref(?:erence)?\.?|id)\s*[:#|=\-]?\s*(.*)$',re.I)
+    pattern=re.compile(r'^\s*(?:'+labels+r')\s*(?:(?:number\b|no\b\.?|#|ref(?:erence)?\b\.?|id\b)\s*[:#|=\-]?|[:=|])\s*(.*)$',re.I) if labels else None
     found=[]
     for source in sources:
         lines=source['text'].splitlines()
         for index,line in enumerate(lines):
-            match=pattern.match(line)
+            match=pattern.match(line) if pattern else None
             raw=None;excerpt=line
             if match:
                 raw=match.group(1).strip(' \t:|=#')
@@ -56,7 +62,8 @@ def find_references(sources,category):
                     following=lines[index+1].strip()
                     if not re.search(r'[:=|]',following):raw=following;excerpt=line+'\n'+lines[index+1]
             elif rule['prefixes']:
-                token=re.fullmatch(r'\s*((?:'+ '|'.join(rule['prefixes'])+r')[-/]?[A-Z0-9][A-Z0-9./-]*)\s*',line,re.I)
+                prefixes = '|'.join(re.escape(prefix) for prefix in rule['prefixes'])
+                token=re.fullmatch(r'\s*((?:'+prefixes+r')[-/]?[A-Z0-9][A-Z0-9./-]*)\s*',line,re.I)
                 if token:raw=token.group(1)
             if not raw:continue
             raw=re.split(r'\s*\|\s*|\s+(?:Revision|Rev\.?|Sheet|Date)\s*[:#]',raw,flags=re.I)[0].strip()

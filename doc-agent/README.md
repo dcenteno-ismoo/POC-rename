@@ -8,7 +8,7 @@ CODE_MMDDYYYY.ext      e.g.  Goulds Pumps proposal dated 08/24/2016  ->  RFQABC5
 
 - **CODE** = the client's code from the **lookup sheet** (`lookup.xlsx`)
 - **MMDDYYYY** = the document's own date
-- **ext** = the file's *real* type
+- **ext** = the file's _real_ type
 
 Fully deterministic: no LLM. Same file in, same name out. Originals are never changed.
 
@@ -26,10 +26,10 @@ Fully deterministic: no LLM. Same file in, same name out. Originals are never ch
 
 `lookup.xlsx`, one row per client, header row with **Company** and **Code**:
 
-| Company | Code |
-|---|---|
-| Container Corporation Philippines | POCCC123 |
-| Goulds Pumps | RFQABC543 |
+| Company                           | Code      |
+| --------------------------------- | --------- |
+| Container Corporation Philippines | POCCC123  |
+| Goulds Pumps                      | RFQABC543 |
 
 Edit it in Excel (close it before uploading; Excel locks the file). Changes are picked up on the next file, no restart. To add a client, add a row. `companies.json` is no longer used.
 
@@ -37,22 +37,85 @@ Edit it in Excel (close it before uploading; Excel locks the file). Changes are 
 
 Read from the document text:
 
-| Text found | Category |
-|---|---|
-| `Proposal` | Request For Quotation |
-| `Purchase Order` | Purchase Order |
-| `Purchase Requisition` | Purchase Requisition |
+| Text found             | Category              |
+| ---------------------- | --------------------- |
+| `Proposal`             | Request For Quotation |
+| `Purchase Order`       | Purchase Order        |
+| `Purchase Requisition` | Purchase Requisition  |
 
-If a document contains more than one of these, **"Proposal" always wins** (Request For Quotation), whatever else the text says. Without "Proposal", the phrase that appears **first** wins (a title comes first). The others are shown as a warning. No match = "Uncategorized" (still renamed; the category is not part of the name).
+Configured document headings take precedence. If no heading matches, **Proposal**
+takes precedence among the fallback phrases. Otherwise the first fallback match wins.
 A warning also appears when the category does not fit the sheet code (for example a Purchase Order for a client whose code starts with `RFQ`).
 
-## Run
+Open **Rules Builder** at `/rules` to edit and test headings, reference labels,
+and standalone reference prefixes. On **Proceed with Renaming**, unclassified
+files, files with mixed headings, and unsupported formats are copied to
+`review\<batch>\Unknown\`. Files with detected damage are copied to
+`review\<batch>\Corrupted\`. Each copy has a JSON report alongside it.
 
-For a local token-free demonstration, run **`start-demo.bat`** in the same environment
-where your source allowed roots are configured. It sets `DOCAGENT_DEMO_MODE=1` and
-uses the existing local AI launcher. Token forms are hidden and document/source/export
-token checks are bypassed. Allowed-folder checks and read-only scanning remain enforced.
-Keep the localhost binding. Run with `DOCAGENT_DEMO_MODE=0` to restore token checks.
+## Windows installer
+
+Copy `dist\DocAgent-Setup-x64.exe` to the destination Windows x64 PC and run it.
+Choose a program folder and a separate data folder, then open **doc-agent** from
+the **Project RICH doc-agent** Start menu group. The installer includes Python
+and OCR. The [installation guide](installer/INSTALL.txt) covers the lookup sheet,
+source folders, access tokens, and optional Ollama and LibreOffice setup.
+
+To rebuild the installer, use Windows x64 with the Inno Setup 6 compiler and
+Python with pip 23.0 or newer. From `doc-agent`, run:
+
+```powershell
+PowerShell -NoProfile -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
+```
+
+Pass `-Compiler 'D:\Tools\Inno Setup 6\ISCC.exe'` if the compiler is in a
+custom location. The build downloads the runtime and Windows wheels and writes
+`dist\DocAgent-Setup-x64.exe`. Keep `installer\requirements-windows-x64.txt`
+in sync when updating app dependencies.
+
+## Run from source (Windows PowerShell)
+
+From the Project RICH repository root, start the web app with Python installed:
+
+```powershell
+Set-Location '.\POC-rename\doc-agent'
+$env:DOCAGENT_DOCUMENTS_TOKEN = 'documents'
+$env:DOCAGENT_SOURCE_ROOTS = ConvertTo-Json -InputObject @((Join-Path $PWD.Path 'demo-training-samples'), '\\NAS\Engineering') -Compress
+$env:DOCAGENT_SOURCES_ADMIN_TOKEN = 'admin'
+.\start.bat
+```
+
+The launcher creates `.venv` and installs missing Python packages on first run.
+Open <http://127.0.0.1:8000> if the browser does not open automatically. Press
+**Ctrl+C** to stop the server. If port 8000 is in use, run
+`.\start.bat --port 8001` and open <http://127.0.0.1:8001>.
+
+### Start with local AI
+
+With Ollama installed and running, download the default model once, then launch
+from `doc-agent`:
+
+```powershell
+ollama pull qwen2.5:3b
+.\start-local-ai.bat
+```
+
+If Ollama is not running, start `ollama serve` in a separate PowerShell window
+and leave it open. To choose another installed model, set `$env:DOCAGENT_AI_MODEL`
+before running the launcher.
+
+### Start the token-free local demo
+
+After the Ollama setup above, run from `doc-agent`:
+
+```powershell
+.\start-demo.bat
+```
+
+This launcher sets `DOCAGENT_DEMO_MODE=1` and skips document, source, and export
+token checks. Source scans still require configured allowed roots and are read-only.
+To return to token checks, stop the demo and run the standard or local AI launcher
+with `$env:DOCAGENT_DEMO_MODE = '0'` in the same PowerShell session.
 
 Assistant phrase searches group matches by canonical file, count exact case-insensitive
 phrase occurrences across stored passages, and show the top three documents. Document
@@ -129,6 +192,7 @@ with friendly fallback replies when unavailable. Messages containing document qu
 continue through evidence-backed retrieval, including greetings followed by a document
 question. The `/assistant` chat now persists conversation history and discussed records;
 the older `/api/library-ask` endpoint remains stateless for compatibility.
+
 - `/library`: upload, process, search and review the documents used by the assistant.
 
 For local Ollama, download `qwen2.5:3b` and run `start-local-ai.bat`. The launcher
@@ -259,8 +323,6 @@ and leave original files, demo samples and shared OCR caches untouched. Clearing
 workspace reset, not secure erasure of cached text or backups. The localhost app has
 the same access model for these endpoints as its existing uploads and reviews.
 
-Double-click **`start.bat`**. First run installs the missing packages (~2 min), then the browser opens at http://127.0.0.1:8000.
-
 Drop files → **Rename files** → download each file or **Download all (ZIP)**.
 Renamed copies are saved in `out\<batch>\`. Originals are never changed. Files that can't be named go to `review\<batch>\` with a `.json` explaining why.
 
@@ -288,7 +350,6 @@ lookup.xlsx    clients and codes
 record.jsonl   created on first run: every processed file
 ```
 
-
 ### Unified Documents workspace
 
 Documents is now the single place to upload files/folders, search uploaded and
@@ -307,7 +368,6 @@ New uploads use the existing document pipeline directly; no separate training st
 or model fine-tuning is required.
 
 UI interaction checks: `node tests/document-workspace.cjs`.
-
 
 ### Procurement fields in source scans
 
