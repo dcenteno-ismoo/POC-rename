@@ -27,7 +27,12 @@ class SharedUITests(unittest.TestCase):
                 self.assertEqual(len(parser.bodies),1)
                 self.assertIn('rich-app',parser.bodies[0])
                 self.assertEqual(len(parser.ids),len(set(parser.ids)))
-                self.assertIn('/assets/app.css',html)
+                if key in dict(NAV):
+                    self.assertIn('/assets/workspace.css',html)
+                    self.assertIn('/assets/vue.global.prod.js',html)
+                    self.assertIn('Vue.createApp',html)
+                else:
+                    self.assertIn('/assets/app.css',html)
                 self.assertNotIn('<rich-shell>',html)
 
     def test_workflow_controls_preserved(self):
@@ -42,7 +47,7 @@ class SharedUITests(unittest.TestCase):
         for page in ('library','training'):
             self.assertEqual(render_page(page),render_page('documents'))
         html=render_page('documents');parser=PageParser();parser.feed(html)
-        self.assertEqual([a['href'] for a in parser.links],['/documents','/sources','/assistant','/','/rules'])
+        self.assertEqual([a['href'] for a in parser.links],['/sources','/search','/files','/assistant'])
         self.assertNotIn('Upload &amp; Review',html)
         self.assertNotIn('AI Training',html)
 

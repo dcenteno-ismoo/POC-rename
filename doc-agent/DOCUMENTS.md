@@ -7,31 +7,12 @@ The existing `/library` upload/review page and Assistant remain available.
 
 ## Access setup
 
-Set a private reader token in the PowerShell session used to start the application:
-
-```powershell
-$env:DOCAGENT_DOCUMENTS_TOKEN = 'documents'
-.\start-local-ai.bat
-```
-
-An existing `DOCAGENT_SOURCES_ADMIN_TOKEN` is also accepted for document access.
-Sources management still requires its own administrator credential. The Documents
-workspace fails closed if neither credential is configured.
-
-Enter the token on Documents. A signed, HttpOnly, SameSite=Strict cookie grants
-eight hours of access, allowing PDF previews and ordinary citation links without
-putting tokens in URLs or browser persistent storage. Use Lock to clear the cookie.
-Changing the signing credential invalidates existing sessions. HTTPS sessions use
-Secure cookies; the existing localhost HTTP launch remains supported.
-
-When either credential is configured, existing Library, Assistant chat and Training
-data APIs also require a valid reader/admin header or document session, preventing
-legacy citation endpoints from bypassing document authorization. Their HTML shells
-remain public so navigation can lead to the unlock page. New authenticated clients
-may send `X-Documents-Token`; Sources tools may use `X-Sources-Admin-Token`.
-Without configured credentials, the older localhost APIs retain their existing
-behavior, but the new Documents API remains locked. Keep the localhost binding.
-This is a shared local-reader capability, not multi-user or per-project RBAC.
+Open /search for public filename, tag and text excerpt searches.
+The Documents inspector, original files, upload tools and other modules
+require the shared workspace password. A signed HttpOnly browser cookie
+grants access for up to eight hours. Select Lock workspace to sign out.
+Restarting the local server expires sessions. The same access rules apply
+to API requests. POST the password form to /unlock and retain the cookie.
 
 ## Search and inspection
 

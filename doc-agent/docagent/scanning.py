@@ -1,4 +1,5 @@
 """Durable, bounded read-only source scans. Extraction uses managed snapshots only."""
+from . import inventory
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ class Scans:
         self.sources=sources;self.store=sources.store
         self.excluded=[Path(p).resolve() for p in (self.store.root,*excluded)]
         with self.store.db() as db:
+            inventory.initialize(db)
             db.executescript('''
             CREATE TABLE IF NOT EXISTS source_scan_jobs (
               id TEXT PRIMARY KEY,source_id TEXT NOT NULL,root TEXT NOT NULL,full INTEGER NOT NULL,
@@ -150,31 +152,72 @@ class Scans:
             return Path(name),digest.hexdigest(),before
         except BaseException:Path(name).unlink(missing_ok=True);raise
 
-    def file(self,job,path,root,owner):
-        relative=str(path.relative_to(root));kind='new';temporary=None;failed=False
+    def file(self, job, path, root, owner):
+        from .detect import TEXT_EXTS, OFFICE_NATIVE, OFFICE_CONVERT, IMAGE_EXTS
+        relative = str(path.relative_to(root))
+        temporary = None
+        info = digest = None
         try:
-            self.checkpoint(job,owner);self.safe_path(path,root);info=path.stat()
-            from .detect import TEXT_EXTS,OFFICE_NATIVE,OFFICE_CONVERT,IMAGE_EXTS
-            supported=TEXT_EXTS|OFFICE_NATIVE|OFFICE_CONVERT|IMAGE_EXTS|{'pdf'}
-            if path.suffix.lower().lstrip('.') not in supported:
-                self.result(job,relative,'unsupported','Skipped',error='Unsupported extension');return
+            info = path.stat()
             with self.store.db() as db:
-                previous=db.execute('SELECT * FROM source_file_state WHERE source_id=? AND root=? AND path=?',(job['source_id'],job['root'],relative)).fetchone()
-                finished=db.execute('SELECT * FROM source_scan_files WHERE scan_id=? AND path=?',(job['id'],relative)).fetchone()
-            if finished and finished['status']=='Indexed' and (finished['size'],finished['mtime_ns'])==(info.st_size,info.st_mtime_ns):return
-            if previous and not job['full'] and (previous['size'],previous['mtime_ns'])==(info.st_size,info.st_mtime_ns):
-                try:document=self.store.get(previous['document_id'])
-                except KeyError:document=None
-                if document and document['status']=='Completed':
+                previous = db.execute("""SELECT * FROM source_file_state
+                    WHERE source_id=? AND root=? AND path=?""",
+                    (job['source_id'], job['root'], relative)).fetchone()
+            if previous and not job['full'] and (previous['size'], previous['mtime_ns']) == (info.st_size, info.st_mtime_ns):
+                try:
+                    document = self.store.get(previous['document_id'])
+                except KeyError:
+                    document = None
+                if document and document['status'] == 'Completed':
                     from .procurement import refresh_saved_scan
-                    refresh_saved_scan(self.store,document['id'])
-                    self.result(job,relative,'unchanged','Skipped',document_id=document['id'],size=info.st_size,mtime_ns=info.st_mtime_ns);return
-            if previous:kind='modified'
-            self.result(job,relative,kind,'Pending')
-            temporary,fingerprint,info=self.snapshot(path,root,job,owner)
-            if previous and fingerprint==previous['fingerprint']:kind='unchanged'
-            document_id=self.store.ingest(temporary,path.name,initial_status='Scan indexing',origin_kind='source');temporary=None
+                    refresh_saved_scan(self.store, document['id'])
+                    with self.store.db() as db:
+                        self.guard(db, owner)
+                        inventory.index_file(db, job, relative, info, previous['fingerprint'], document['id'])
+                        inventory.finish(db, job, relative, document)
+                    self.result(job, relative, 'unchanged', 'Skipped', document_id=document['id'], error=None)
+                    return
+            temporary, digest, info = self.snapshot(path, root, job, owner)
+            supported = TEXT_EXTS | OFFICE_NATIVE | OFFICE_CONVERT | IMAGE_EXTS | {'pdf'}
+            if path.suffix.lower().lstrip('.') not in supported:
+                with self.store.db() as db:
+                    self.guard(db, owner)
+                    inventory.index_file(db, job, relative, info, digest, error='Unsupported extension')
+                self.result(job, relative, 'unsupported', 'Skipped', error='Unsupported extension')
+                return
+            kind = 'new'
+            if previous:
+                kind = 'unchanged' if previous['fingerprint'] == digest else 'modified'
+            identity = self.store.ingest(temporary, path.name, initial_status='Scan indexing', origin_kind='source')
+            with self.store.db() as db:
+                self.guard(db, owner)
+                inventory.index_file(db, job, relative, info, digest, identity)
+            self.result(job, relative, kind, 'Pending', document_id=identity, size=info.st_size,
+                        mtime_ns=info.st_mtime_ns, error=None)
+        except (Interrupted, Cancelled):
+            raise
+        except Exception as exc:
+            error = str(exc) if isinstance(exc, ValueError) else 'Cannot index file (' + type(exc).__name__ + ')'
+            with self.store.db() as db:
+                self.guard(db, owner)
+                inventory.index_file(db, job, relative, info, digest, error=error)
+            self.result(job, relative, 'failed', 'Failed', error=error, needs_review=1)
+        finally:
+            if temporary:
+                temporary.unlink(missing_ok=True)
+
+    def read_file(self, job, entry, root, owner):
+        from .detect import IMAGE_EXTS
+        relative = entry['path']
+        path = root / relative
+        kind = entry['change_kind']
+        document_id = entry['document_id']
+        failed = False
+        author = None
+        try:
+            self.checkpoint(job, owner)
             document=self.store.get(document_id)
+            fingerprint = document['version']
             if document['status']=='Failed' and document['machine'] is None:
                 with self.store.db() as db:
                     db.execute("UPDATE documents SET status='Scan indexing',attempt=attempt+1,error=NULL WHERE id=? AND status='Failed'",(document_id,))
@@ -203,6 +246,7 @@ class Scans:
                 self.checkpoint(job,owner)
                 self.store.stage(document,'Completed',scan_owner=owner,sources=json.dumps(sources),machine=json.dumps(output),search_text='\n'.join(s['text'] for s in sources),model='deterministic-source-rules',prompt_version=RULES_VERSION,finished=time.time())
                 document=self.store.get(document_id)
+                author = rec.meta.get('author')
                 confidence=rec.ocr_confidence
             elif document['status']=='Completed':
                 from .procurement import refresh_saved_scan
@@ -215,10 +259,11 @@ class Scans:
             needs_review=document['review_status']!='Verified'
             with self.store.db() as db:
                 self.guard(db,owner)
-                db.execute('INSERT INTO source_file_state VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source_id,root,path) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,fingerprint=excluded.fingerprint,document_id=excluded.document_id,last_scan_id=excluded.last_scan_id',(job['source_id'],job['root'],relative,info.st_size,info.st_mtime_ns,fingerprint,document_id,job['id']))
+                inventory.finish(db, job, relative, document, author)
+                db.execute('INSERT INTO source_file_state VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source_id,root,path) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,fingerprint=excluded.fingerprint,document_id=excluded.document_id,last_scan_id=excluded.last_scan_id',(job['source_id'],job['root'],relative,entry['size'],entry['mtime_ns'],fingerprint,document_id,job['id']))
                 from .documents import record_origin
                 record_origin(db,document_id,'source',job['source_id']+'|'+job['root']+'|'+relative,path.name,job['source_id'],str(path))
-            self.result(job,relative,kind,'Indexed',document_id=document_id,confidence=confidence,needs_review=int(needs_review),size=info.st_size,mtime_ns=info.st_mtime_ns,error=None)
+            self.result(job,relative,kind,'Indexed',document_id=document_id,confidence=confidence,needs_review=int(needs_review),error=None)
         except Cancelled:
             if 'document' in locals() and document['status']=='Scan indexing':
                 self.store.stage(document,'Failed',scan_owner=owner,error='Scan cancelled before indexing completed',finished=time.time())
@@ -230,9 +275,12 @@ class Scans:
             error=str(exc) if isinstance(exc,(ValueError,PermissionError)) else 'Processing failed ('+type(exc).__name__+')'
             if 'document' in locals() and document['status']=='Scan indexing':
                 self.store.stage(document,'Failed',scan_owner=owner,error=error,finished=time.time())
+            with self.store.db() as db:
+                self.guard(db, owner)
+                db.execute('UPDATE inventory SET state=?,error=?,output=NULL WHERE scan=? AND relative=?',
+                           (inventory.FAILED, error, job['id'], relative))
             self.result(job,relative,kind,'Failed',error=error,needs_review=1)
         finally:
-            if temporary:temporary.unlink(missing_ok=True)
             if failed:
                 # Some PDF parsers retain a partially opened document in an
                 # exception cycle; release it after the exception scope ends.
@@ -265,12 +313,19 @@ class Scans:
                 except (Cancelled,Interrupted):raise
                 except Exception:self.result(job,str(directory.relative_to(root)) or '.','directory','Failed',error='Cannot read source directory',needs_review=1)
             with self.store.db() as db:db.execute('UPDATE source_scan_jobs SET discovery_complete=1 WHERE id=?',(identity,))
+            for entry in self.get(identity)['files']:
+                if entry['status'] == 'Pending' and entry['document_id']:
+                    self.read_file(job, entry, root, owner)
         except Cancelled as exc:status='Cancelled';error=str(exc)
         except LeaseLost:return
         except Interrupted:status='Queued';error='Worker stopped; scan will resume after restart'
         except Exception:status='Failed';error='Source became inaccessible or registration changed'
         with self.store.db() as db:
             self.guard(db,owner)
+            if status in ('Cancelled', 'Failed'):
+                db.execute("""UPDATE documents SET status='Failed', error=? WHERE status='Scan indexing'
+                              AND id IN (SELECT document_id FROM inventory WHERE scan=?)""", (error, identity))
+                db.execute("UPDATE inventory SET error=? WHERE scan=? AND state=?", (error,identity,inventory.INDEXED))
             db.execute('UPDATE source_scan_jobs SET status=?,error=?,finished=? WHERE id=?',(status,error,time.time(),identity))
             count=db.execute('SELECT count(*) FROM source_file_state WHERE source_id=? AND root=?',(job['source_id'],job['root'])).fetchone()[0]
             db.execute('UPDATE project_sources SET last_scan_at=?,indexed_files=? WHERE id=? AND resolved_path=?',(self.sources.now(),count,job['source_id'],job['root']))

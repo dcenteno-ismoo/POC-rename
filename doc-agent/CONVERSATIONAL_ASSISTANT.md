@@ -65,9 +65,7 @@ extraction can still participate in grounded OCR-text Q&A; structured fields may
 
 Grounded chat now retrieves through the unified `DocumentLibrary` FTS5 index,
 with its substring fallback when FTS5 is unavailable. This includes canonical uploads,
-scanned Sources and saved Training context. The existing reader/admin authorization
-dependency runs before chat retrieval; it is a shared local-library permission model,
-not per-project/multi-user access control. Acquired text is eligible once transactionally
+scanned Sources and saved Training context. Chat retrieval requires an unlocked workspace session. Acquired text is eligible once transactionally
 indexed, even if later structured AI extraction failed; processing state remains visible.
 
 Unreviewed citations carry an explicit response warning. Neither a Training example

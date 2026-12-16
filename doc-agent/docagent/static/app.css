@@ -36,3 +36,21 @@ body.rich-app{margin:0;padding:0;max-width:none;background:var(--rich-bg);color:
 .rich-documents #detail fieldset{min-width:0;margin:12px 0;border:1px solid var(--rich-border);border-radius:8px}
 .rich-documents #detail form label{margin:8px 0}
 .rich-documents #detail form input,.rich-documents #detail form select{width:100%;padding:8px}
+
+.catalog form,.catalog .tools {display:flex;flex-wrap:wrap;align-items:end;gap:14px;margin:18px 0}
+.catalog form,.catalog article,.catalog table {background:white;border:1px solid var(--rich-border);border-radius:10px;padding:20px;margin-bottom:12px}
+.catalog label {display:grid;gap:5px;font-weight:600}
+.catalog label:first-child {flex:1;min-width:210px}
+.catalog input,.catalog select,.catalog button,.rich-header button {font:inherit;border:1px solid #c5d2df;border-radius:6px;background:white;padding:9px 12px;color:inherit;max-width:100%}
+.catalog button,.catalog summary,.rich-header button {cursor:pointer}
+.catalog button[aria-pressed=true],.catalog form button {background:#205990;color:white}
+.catalog button:disabled {opacity:.5;cursor:default}
+.catalog a {color:#205990;font-weight:600}
+.catalog table {width:100%;border-spacing:0;text-align:left}
+.catalog td,.catalog th {vertical-align:top;padding:12px;border-bottom:1px solid var(--rich-border);white-space:pre-line;overflow-wrap:anywhere;min-width:120px}
+.catalog td:first-child {width:34%}
+.catalog article {overflow-wrap:anywhere}
+.catalog article span {margin-left:10px;padding:3px 8px;background:#e5f0f9;border-radius:5px}
+.rich-header-inner {position:relative}
+.rich-header-inner>form {position:absolute;right:24px;top:10px}
+@media(max-width:650px){.rich-header-inner>form {position:static;margin:8px 0}}

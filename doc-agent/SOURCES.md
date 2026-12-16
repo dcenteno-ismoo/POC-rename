@@ -7,20 +7,16 @@ the existing readers, OCR, classification and reference rules. Originals are not
 
 ## Administrator configuration
 
-Set both variables in the PowerShell session that starts Project RICH:
+Set allowed folders in settings.json for an installed app. When running
+from source, set the environment variable before starting Project RICH.
 
 ```powershell
-$env:DOCAGENT_SOURCE_ROOTS = '["C:\\Users\\Ervin\\Personal Projects\\Ismoo\\Project RICH\\POC-rename\\doc-agent\\demo-training-samples", "\\\\NAS\\Engineering"]'
-$env:DOCAGENT_SOURCES_ADMIN_TOKEN = 'admin'
+$env:DOCAGENT_SOURCE_ROOTS = ConvertTo-Json -InputObject @((Join-Path $PWD.Path 'demo-training-samples')) -Compress
 .\start-local-ai.bat
 ```
 
-Replace example roots with actual folders explicitly approved for registration.
-Use JSON escaping for backslashes. The app does not default to the workspace,
-drive root or entire computer. Missing configuration fails closed. The token is
-a local administrator capability: share it only with administrators. Enter it on
-the Sources page; it remains in memory, not browser persistent storage. Reload
-or Lock workspace to remove it. Do not put it in URLs or commit it to the repository.
+Register folders under the allowed roots. Unlock Sources with the shared
+workspace password. Choose Lock workspace to sign out.
 If the app is already running, stop that instance before launching with new variables.
 
 UNC shares and mapped drives use the Windows account running the app. The module
@@ -43,7 +39,7 @@ working network connectivity and that account's share and filesystem permissions
 - Disabling requests an active scan to stop at its next checkpoint. Removing deletes one registration row;
   it never deletes or edits source files, existing Library records, or Training data.
 - No arbitrary filesystem browsing, directory listings, or client-submitted shell
-  commands are exposed. All source-data APIs require `X-Sources-Admin-Token`.
+  commands are exposed. All source-data APIs require an unlocked workspace session.
 
 ## Persistence and migration
 
@@ -110,7 +106,6 @@ Permission failures and canonical-path escape guards are covered by unit tests.
 The scan live test also exercises native PDF reading, real scanned-PDF/image OCR,
 incremental/full scans, duplicates, corrupt/unsupported files, and unchanged originals.
 
-For the Rescon demo: configure a narrow root and token, start the app, connect as
-administrator, register a folder, edit its description, disable/re-enable it,
+For the Rescon demo: configure a narrow root, start the app, unlock Sources, register a folder, edit its description, disable/re-enable it,
 restart the app, then reconnect and confirm the registration persists. Removing
 the registration must leave the original folder and its files intact.

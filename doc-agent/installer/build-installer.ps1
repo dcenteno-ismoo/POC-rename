@@ -88,16 +88,19 @@ try {
     Get-ChildItem -LiteralPath $source -File -Filter '*.py' | Copy-Item -Destination $package
     Copy-Item -LiteralPath (Join-Path $source 'static') -Destination $package -Recurse
     Copy-Item -LiteralPath (Join-Path $project 'demo-training-samples') -Destination $app -Recurse
-    Copy-Item -LiteralPath (Join-Path $project 'reference-rules.json'), (Join-Path $PSScriptRoot 'launch.py'), (Join-Path $PSScriptRoot 'INSTALL.txt') -Destination $app
+    Copy-Item -LiteralPath (Join-Path $project 'reference-rules.json'), (Join-Path $PSScriptRoot 'launch.py'), (Join-Path $PSScriptRoot 'desktop.py'), (Join-Path $PSScriptRoot 'rich.ico'), (Join-Path $PSScriptRoot 'INSTALL.txt') -Destination $app
 
     & $embedded -B -c 'import cv2, onnxruntime, pymupdf, rapidocr, pillow_heif, sqlite3'
     if ($LASTEXITCODE -ne 0) { throw 'The bundled runtime could not load its native libraries.' }
 
+    & $embedded -B (Join-Path $PSScriptRoot 'verify_desktop.py')
+    if ($LASTEXITCODE -ne 0) { throw 'The bundled desktop launcher failed its smoke test.' }
+
     & $Compiler /Qp "/DPayload=$stage" "/DDistDir=$stage" "/DBuildVersion=$version" (Join-Path $PSScriptRoot 'doc-agent.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed to compile the installer.' }
 
-    $installer = Join-Path $dist 'DocAgent-Setup-x64.exe'
-    Copy-Item -LiteralPath (Join-Path $stage 'DocAgent-Setup-x64.exe') -Destination $installer -Force
+    $installer = Join-Path $dist 'Project-RICH-Setup-x64.exe'
+    Copy-Item -LiteralPath (Join-Path $stage 'Project-RICH-Setup-x64.exe') -Destination $installer -Force
     Get-Item -LiteralPath $installer | Select-Object FullName,Length
     Write-Output "SHA-256 $((Get-FileHash -LiteralPath $installer).Hash)"
 } finally {

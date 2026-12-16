@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import secrets
 import sys
 from tempfile import NamedTemporaryFile
 
@@ -11,9 +10,6 @@ from tempfile import NamedTemporaryFile
 def read_settings(path):
     if not path.exists():
         defaults = {
-            "DOCAGENT_DOCUMENTS_TOKEN": secrets.token_urlsafe(24),
-            "DOCAGENT_SOURCES_ADMIN_TOKEN": secrets.token_urlsafe(24),
-            "DOCAGENT_EXPORT_TOKEN": secrets.token_urlsafe(24),
             "DOCAGENT_SOURCE_ROOTS": [],
             "DOCAGENT_DATE_ORDER": "MDY",
             "DOCAGENT_AI_URL": "",
@@ -45,12 +41,19 @@ def read_settings(path):
 
 def main():
     sys.dont_write_bytecode = True
-    sys.stdout.reconfigure(encoding="utf-8")
+    if sys.stdout:
+        sys.stdout.reconfigure(encoding="utf-8")
     app_dir = Path(__file__).resolve().parent
     install_location = app_dir.parent / "data-location.txt"
     data_dir = Path(os.environ.get("DOCAGENT_ROOT") or install_location.read_text("utf-8-sig").strip()).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     os.environ["DOCAGENT_ROOT"] = str(data_dir)
+    desktop = "--desktop" in sys.argv or "--stop" in sys.argv
+    if desktop:
+        sys.stdout = sys.stderr = (data_dir / "desktop.log").open("a", encoding="utf-8", buffering=1)
+        from desktop import run
+        if "--stop" in sys.argv:
+            return run(data_dir, stop=True)
     read_settings(data_dir / "settings.json")
 
     # Keep edited rules alongside the rest of the user data across upgrades.
@@ -65,6 +68,9 @@ def main():
             except FileExistsError:
                 pass
 
+    if desktop:
+        return run(data_dir)
+
     from docagent.web import main as serve
 
     print(f"Data folder: {data_dir}")
@@ -74,8 +80,15 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ImportError, OSError, ValueError) as error:
+    except Exception as error:
+        if "--desktop" in sys.argv or "--stop" in sys.argv:
+            import ctypes
+            import traceback
+            if sys.stderr:
+                traceback.print_exc()
+            ctypes.windll.user32.MessageBoxW(None, str(error), "Project RICH", 0x10)
+            sys.exit(1)
         print(f"Could not start doc-agent. {error}", file=sys.stderr)
-        if sys.stdin.isatty():
+        if sys.stdin and sys.stdin.isatty():
             input("Press Enter to close.")
         sys.exit(1)

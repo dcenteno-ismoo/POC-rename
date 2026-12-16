@@ -13,6 +13,7 @@ def keys():return [v for v in (os.environ.get('DOCAGENT_DOCUMENTS_TOKEN'),os.env
 
 
 def authorized(request: Request,required=True):
+    if getattr(request.state, 'unlocked', False):return
     from .demo import demo_mode
     if demo_mode():return
     allowed=keys()

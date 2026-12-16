@@ -29,6 +29,10 @@ from .documents_api import router as documents_router
 app.include_router(documents_router)
 from .rules_api import router as rules_router
 app.include_router(rules_router)
+from .access import gate
+from .files_api import router as files_router
+app.middleware('http')(gate)
+app.include_router(files_router)
 
 @app.on_event('startup')
 def library_startup():
@@ -71,6 +75,16 @@ def _safe_name(name: str) -> str:
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
     return render_page('renamer')
+
+
+@app.get('/assets/vue.global.prod.js')
+def vue_runtime():
+    return FileResponse(STATIC/'vue.global.prod.js', media_type='application/javascript')
+
+
+@app.get('/assets/workspace.css')
+def workspace_style():
+    return FileResponse(STATIC/'workspace.css', media_type='text/css')
 
 
 @app.get('/assets/app.css')
@@ -213,7 +227,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args()
-    url = f"http://127.0.0.1:{a.port}"
+    url = f"http://127.0.0.1:{a.port}/search"
     print(f"doc-agent {__version__}  ->  {url}   (Ctrl+C to stop)")
     print(f"renamed files: {config.OUT_DIR}")
     if not a.no_browser:

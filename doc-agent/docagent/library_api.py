@@ -195,11 +195,6 @@ def review(identity: str, body: Review):
 
 
 @router.get('/api/library-export')
-def export(x_export_token: str = Header(default='')):
-    import secrets
-    token = os.environ.get('DOCAGENT_EXPORT_TOKEN')
-    from .demo import demo_mode
-    if not demo_mode() and (not token or not secrets.compare_digest(token, x_export_token)):
-        raise HTTPException(403, 'Export requires the configured server export token')
+def export():
     return Response('\n'.join(json.dumps(row) for row in store.export()), media_type='application/x-ndjson',
                     headers={'Content-Disposition':'attachment; filename="approved-examples.jsonl"'})

@@ -106,6 +106,9 @@ class Store:
             if any(p.parent!=self.root.resolve() for p in paths):
                 raise ValueError('Stored source path is outside the document library')
             for path in paths: path.unlink(missing_ok=True)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='inventory'").fetchone():
+                db.execute('DELETE FROM inventory')
+                db.execute('DELETE FROM file_tags')
             db.execute('DELETE FROM history')
             db.execute('DELETE FROM documents')
             return len(rows)
@@ -134,6 +137,10 @@ class Store:
                                 (*values.values(), job['id'], job['attempt']))
             if not result.rowcount:
                 raise RuntimeError('Stale processing attempt')
+            if ('search_text' in values or 'sources' in values) and scan_owner is None and db.execute("SELECT 1 FROM sqlite_master WHERE name='tag_rules'").fetchone():
+                from .inventory import tag_document
+                text = db.execute('SELECT text FROM document_search WHERE document_id=?', (job['id'],)).fetchone()
+                tag_document(db, job['id'], text[0] if text else '')
             self.event(db, job['id'], job['attempt'], stage, payload={'done': done, 'total': total})
 
     def retry(self, identity):

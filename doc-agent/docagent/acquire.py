@@ -192,6 +192,7 @@ def _docx(path: Path, rec: Record) -> None:
     from docx.text.paragraph import Paragraph
 
     d = docx.Document(str(path))
+    rec.meta["author"] = d.core_properties.author
     lines: list[str] = []
     for s in d.sections:                         # letterhead often lives in the page header
         for p in s.header.paragraphs:
@@ -215,6 +216,7 @@ def _xlsx(path: Path, rec: Record) -> None:
     # File object also supports extensionless stored uploads. Macros are never run.
     with path.open('rb') as source:
         wb = openpyxl.load_workbook(source, data_only=True, read_only=True)
+        rec.meta["author"] = wb.properties.creator
         try:
             for ws in wb.worksheets:
                 for row in ws.iter_rows():
@@ -239,6 +241,7 @@ def _xlsx(path: Path, rec: Record) -> None:
 def _pptx(path: Path, rec: Record) -> None:
     from pptx import Presentation
     prs = Presentation(str(path))
+    rec.meta["author"] = prs.core_properties.author
     for slide in prs.slides:
         lines: list[str] = []
         for sh in slide.shapes:
@@ -280,6 +283,7 @@ def _pdf(path: Path, rec: Record) -> None:
     with document as doc:
         if doc.needs_pass:
             raise ValueError('PDF requires a password')
+        rec.meta["author"] = (doc.metadata or {}).get("author")
         for page in doc:
             text = page.get_text("text", sort=True)
             if len(text.strip()) > config.PDF_TEXT_MIN_CHARS:
@@ -310,8 +314,10 @@ def _open_image(path: Path) -> Image.Image:
 
 
 # ---------------------------------------------------------------- entry
-def acquire(path: Path, det: Detected) -> Record:
+def acquire(path: Path, det: Detected, *, cache_result: bool = True) -> Record:
     """Shared versioned cache for renaming, training and library processing."""
+    if not cache_result:
+        return _acquire(path, det)
     digest = hashlib.sha256()
     with path.open('rb') as source:
         while chunk := source.read(1 << 20):

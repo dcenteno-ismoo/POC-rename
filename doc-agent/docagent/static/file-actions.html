@@ -1,0 +1,38 @@
+<dialog ref="fileDialog" class="file-dialog" aria-labelledby="fileHeading" @close="viewer.data=null;viewer.password=''">
+ <div class="bar">
+  <h2 id="fileHeading" class="grow">{{viewer.data?.filename || 'File details'}}</h2>
+  <button @click="fileDialog.close()">Close</button>
+ </div>
+ <form class="stack" v-if="viewer.locked" @submit.prevent="unlockFile">
+  <p>Unlock the workspace to see full content and file locations.</p>
+  <label>Workspace password<input type="password" autocomplete="current-password" v-model="viewer.password" required></label>
+  <div><button class="solid" :disabled="viewer.busy">Unlock</button></div>
+ </form>
+ <p v-else-if="!viewer.data && viewer.busy">Loading file details…</p>
+ <template v-if="viewer.data">
+  <div class="tabs">
+   <button :class="{selected:viewer.tab==='text'}" @click="viewer.tab='text'">View content</button>
+   <button :class="{selected:viewer.tab==='locations'}" @click="viewer.tab='locations'">Locations ({{viewer.data.locations.length}})</button>
+  </div>
+  <section v-if="viewer.tab==='text'">
+   <div class="row">
+    <a v-if="viewer.data.document" class="btn" :href="'/api/documents/'+encodeURIComponent(viewer.data.document)+'/original'" target="_blank" rel="noopener">Open saved copy ↗</a>
+    <button v-if="viewer.data.text" @click="copyValue(viewer.data.text,'Text')">Copy text</button>
+    <a v-if="viewer.data.document" class="link" :href="'/documents?document='+encodeURIComponent(viewer.data.document)" target="_blank" rel="noopener">Document details ↗</a>
+   </div>
+   <p class="muted">Text captured during indexing. The source file may have changed since the last scan.</p>
+   <pre class="indexed-text">{{viewer.data.text || 'No extracted text available.'}}</pre>
+  </section>
+  <section v-else>
+   <p v-if="!viewer.data.locations.length">This document has no tracked source folder. Use View content to access the indexed copy.</p>
+   <article v-for="loc in viewer.data.locations" :key="loc.id+loc.target" class="panel">
+    <div class="row"><strong class="grow">{{loc.target==='source'?'Original file':'Renamed copy'}}</strong><span class="badge">{{loc.state}}</span></div>
+    <p><code>{{loc.path}}</code></p>
+    <div class="row"><button class="solid" @click="revealFile(loc)" :disabled="viewer.busy">Show in Explorer</button>
+    <button @click="copyValue(loc.path,'Path')">Copy path</button></div>
+   </article>
+  </section>
+ </template>
+ <p v-if="viewer.message" class="notice" role="status">{{viewer.message}}</p>
+ <p v-if="viewer.error" class="error" role="alert">{{viewer.error}}</p>
+</dialog>

@@ -1,0 +1,119 @@
+<div class="bar rename-heading">
+ <h1>{{advanced?'Advanced settings':'Rename'}}</h1>
+ <button v-if="advanced" @click="tab='batches'">← Back to batches</button>
+ <div v-else class="row"><a class="btn" href="/api/files/report"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Export status to Excel</a>
+  <button class="settings-link" @click="tab='advanced'"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m4 0h9M3 12h11m4 0h3M3 18h3m4 0h11"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>Advanced settings</button>
+ </div>
+</div>
+<p role="alert" v-if="error" class="error">{{error}}</p>
+<p role="status" v-if="notice" class="notice">{{notice}}</p>
+<section v-if="tab==='batches'">
+ <div class="bar"><div><h2>Rename batches</h2><small>{{available.length}} scanned files available · Up to {{size}} per batch</small></div>
+ <div class="row"><button :disabled="busy" @click="run(refresh)">Refresh</button><button class="solid" :disabled="busy||!available.length" @click="begin">+ New batch</button></div></div>
+ <div class="empty" v-if="!busy&&!drafts.length&&!history.length">
+  <h3>{{available.length?'Ready to create a batch':'No files waiting to be renamed'}}</h3>
+  <p>{{available.length?'Select files, review their new names and destinations, then approve the copies.':'Scan a folder in Files to add documents here.'}}</p>
+  <a v-if="!available.length" href="/sources" class="btn">Open Files</a>
+ </div>
+ <div class="table" v-if="drafts.length||history.length">
+ <table><thead><tr><th>Batch</th><th>Files</th><th>Status</th><th>Outcome</th><th>Actions</th></tr></thead><tbody>
+ <tr v-for="b in drafts" :key="b.id"><td><strong>{{b.name}}</strong><small>{{new Date(b.created).toLocaleString()}}</small></td><td>{{b.ids.length}}</td>
+ <td><span class="badge">Draft</span></td><td>Awaiting approval</td>
+ <td><div class="row"><button class="solid" :disabled="busy" @click="review(b)">Review batch</button><button @click="discard(b)" :disabled="busy">Discard</button></div></td></tr>
+ <tr v-for="b in history" :key="b.id"><td><strong>{{b.name||b.id.slice(0,8).toUpperCase()}}</strong><small>{{new Date(b.created).toLocaleString()}}</small></td><td>{{b.files.length}}</td>
+ <td><span class="badge" :class="{good:!b.failed}">{{b.failed?'Completed with errors':'Completed'}}</span></td>
+ <td>{{b.succeeded}} succeeded · {{b.failed}} failed · {{b.skipped}} skipped</td><td><button @click="showResults(b)">View results</button></td></tr>
+ </tbody></table></div>
+ <small>Preview destinations and approve the copies you want to create. Original files stay in place.</small>
+ <section v-if="selected" class="panel" id="batch-results"><div class="bar"><h3>{{selected.name||'Batch'}} · {{selected.id.slice(0,8).toUpperCase()}}</h3><button @click="selected=null">Close</button></div>
+ <div class="row result-counts" aria-label="Filter batch results">
+  <button v-for="status in outcomes" :aria-pressed="outcome===status" @click="outcome=status" :class="'badge outcome-'+status">
+   {{status}} · {{status==='All'?selected.files.length:selected[status.toLowerCase()]}}
+  </button>
+ </div>
+ <div class="table"><table><thead><tr><th>Original file</th><th>Status</th><th>Destination or reason</th></tr></thead><tbody>
+ <tr v-if="!resultRows.length"><td colspan="3">No files with this status.</td></tr>
+ <tr v-for="f in resultRows"><td>{{f.original}}<div v-if="f.id" class="row file-tools"><button @click="viewFile(f.id)">View content</button><button @click="viewFile(f.id,'file','locations')">File locations</button></div></td><td><span class="badge" :class="'outcome-'+f.status">{{f.status}}</span></td>
+ <td :class="{error:f.error}"><strong v-if="f.status==='Skipped'">Already renamed</strong><small>{{f.error||f.output}}</small></td></tr></tbody></table></div></section>
+</section>
+
+<section v-if="tab==='new'">
+ <div class="bar"><h2>New batch</h2><button @click="tab='batches'">Cancel</button></div>
+ <div class="split">
+  <label>Batch name<input v-model.trim="name" maxlength="100" placeholder="Optional name"></label>
+  <label>Find scanned files<input v-model="term" type="search" placeholder="Filename, source path or tag"></label>
+ </div>
+ <p class="muted">Includes successfully read files and failed renames available for retry. Each file can belong to one draft.</p>
+ <div class="bar"><div class="row"><button @click="fill" :disabled="!unselected.length||chosen.length>=size">Select next {{Math.min(size-chosen.length,unselected.length)}}</button>
+ <button class="plain" @click="chosen=[]">Clear selection</button></div>
+ <strong>{{chosen.length}} of {{size}} selected</strong></div>
+ <div class="table queue"><table><thead><tr><th>Include</th><th>File and source</th><th>Status</th><th>Tags</th><th></th></tr></thead><tbody>
+ <tr v-for="f in matches.slice(0,shown)" :key="f.id"><td><input type="checkbox" :aria-label="'Include '+f.previous_name" :value="f.id" v-model="chosen" :disabled="!chosen.includes(f.id)&&chosen.length>=size"></td>
+ <td><strong>{{f.previous_name}}</strong><small>{{f.previous_folder}}</small></td><td>{{f.state}}<small class="error">{{f.error}}</small></td><td>{{f.tags}}</td>
+ <td><button @click="viewFile(f.id)">View content</button></td></tr></tbody></table></div>
+ <div class="bar"><small>{{matches.length}} matching files</small><button v-if="matches.length>shown" @click="shown+=100">Show more</button>
+ <button class="solid" :disabled="busy||!chosen.length" @click="create">Create and review ({{chosen.length}})</button></div>
+</section>
+<section v-if="tab==='preview'">
+ <div class="bar"><div><h2>{{active?.name}}</h2><small>Using saved rules and lookup maps. Unapproved files stay in this draft.</small></div><button @click="tab='batches'">Back to batches</button></div>
+</section>
+<div :class="{'rename-settings':advanced}">
+ <div v-if="advanced" class="settings-menu" role="navigation" aria-label="Rename settings">
+  <button v-for="(label,key) in tools" :key="key" :aria-current="tab===key?'page':null" @click="tab=key">{{label}}</button>
+ </div>
+ <div :class="{'settings-content':advanced}">
+<form v-if="tab==='advanced'" class="stack batch-limit" @submit.prevent="saveSize">
+ <h2>Batch Size</h2>
+ <label>Maximum files per batch<input type="number" required min="1" max="1000" step="1" v-model.number="limit"></label>
+ <small>Choose 1 to 1,000 files. Larger existing drafts can be approved in smaller groups.</small>
+ <div><button class="solid" :disabled="busy">Save batch size</button></div>
+</form>
+<section v-if="tab==='tags'"><div class="bar"><h2>Tag Rules</h2><a href="/api/files/rules" class="btn">Download rules</a></div>
+ <p>{{ruleCount}} active rules. Use the workbook columns Match Type, Pattern and Tag. Choose keyword or regex for each row.</p>
+ <form class="panel stack" @submit.prevent="apply"><label>Replacement workbook<input type="file" name="file" required accept=".xlsx"></label><small>Applying replaces the current rules and updates tags on indexed documents.</small><div><button class="solid" :disabled="busy">Apply workbook</button></div></form>
+ <button @click="tab='rules'">Set conditional tags in Rules Builder</button></section>
+
+<section id="pane" v-show="['maps','rules','preview'].includes(tab)"></section>
+ </div>
+</div>
+<dialog class="builder" ref="dialog"><div class="bar"><h2 id="title"></h2><button id="closeBuilder" @click="dialog.close()">Close</button></div><div id="body"></div></dialog>
+<dialog class="rule-test" ref="tester" aria-labelledby="test-title" @cancel="test.busy && $event.preventDefault()">
+ <div class="bar"><h2 id="test-title">Test rule · {{test.name}}</h2><button :disabled="test.busy" @click="tester.close()">Close</button></div>
+ <p class="muted">Preview the current rules, including unsaved changes. Test files stay out of the index. No files are renamed.</p>
+ <fieldset :disabled="test.busy" class="stack">
+  <div class="row test-modes">
+   <button v-for="m in ['Free text','Single file','Multiple files','Folder']" :aria-pressed="test.mode===m" @click="changeMode(m)">{{m}}</button>
+  </div>
+  <template v-if="test.mode==='Free text'">
+   <label>Sample filename or relative path<input v-model="test.filename" @input="resetResults" placeholder="Orders/sample.pdf"></label>
+   <label>Document text<textarea v-model="test.text" @input="resetResults" rows="6" placeholder="Paste text here, including the document date and reference numbers."></textarea></label>
+  </template>
+  <template v-else>
+   <label>{{test.mode==='Folder'?'Choose a folder including subfolders':'Choose test files'}}
+    <input v-if="test.mode==='Folder'" type="file" webkitdirectory multiple @change="chooseFiles">
+    <input v-else :key="test.mode" type="file" :multiple="test.mode==='Multiple files'" @change="chooseFiles">
+   </label>
+   <small>Only selected files are sent to this local app. The browser does not provide the file creation date.</small>
+  </template>
+  <div class="row">
+   <label class="grow">Document type for this test<select v-model="test.type" @change="resetResults"><option value="">Detect from content</option><option v-for="type in test.types">{{type}}</option></select></label>
+   <button class="solid" id="run-test" :disabled="test.mode==='Free text'?!test.text.trim()||!test.filename.trim():!test.files.length" @click="runTest">Run test</button>
+  </div>
+ </fieldset>
+ <p role="status" class="notice" v-if="test.message">{{test.message}}</p>
+ <p role="alert" class="error" v-if="test.error">{{test.error}}</p>
+ <section v-if="test.rows.length">
+  <div class="bar"><h3>Are the proposed names and folders correct?</h3><small>{{test.rows.filter(r=>r.confirmed).length}} of {{test.rows.length}} confirmed</small></div>
+  <div class="table test-list"><table><thead><tr><th>Original file</th><th>Proposed filename</th><th>Destination folder</th><th>Review</th></tr></thead>
+   <tbody><tr v-for="(r,i) in test.rows" :key="i">
+    <td>{{r.path}}<small>{{r.type}} · {{r.rule||'No rule'}}</small></td>
+    <td>{{r.filename||'—'}}</td><td>{{r.filename?(r.folder||'Output root'):'—'}}</td>
+    <td><span v-if="r.issue" class="error">{{r.issue}}</span><label class="row" v-else><input type="checkbox" :disabled="test.saved||test.busy" v-model="r.confirmed">Correct</label></td>
+   </tr></tbody>
+  </table></div>
+  <div class="row"><button @click="tester.close()" :disabled="test.busy">Back to editing</button>
+   <button id="confirm-test" class="solid" :disabled="test.busy||test.saved||!test.rows.every(r=>r.confirmed)" @click="confirmTest">Confirm and save rules</button>
+  </div>
+  <small>Confirmation saves the current workspace rules and maps. Rename files separately through Batches.</small>
+ </section>
+</dialog>

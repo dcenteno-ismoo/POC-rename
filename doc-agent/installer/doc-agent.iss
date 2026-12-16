@@ -10,10 +10,10 @@
 
 [Setup]
 AppId={{E7888F0E-698E-461E-9438-B6368FB7BEAD}
-AppName=Project RICH doc-agent
+AppName=Project RICH
 AppVersion={#BuildVersion}
 DefaultDirName={localappdata}\Programs\Project RICH\doc-agent
-DefaultGroupName=Project RICH doc-agent
+DefaultGroupName=Project RICH
 DisableDirPage=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -22,14 +22,15 @@ ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.17763
 WizardStyle=modern
 OutputDir={#DistDir}
-OutputBaseFilename=DocAgent-Setup-x64
+OutputBaseFilename=Project-RICH-Setup-x64
 Compression=lzma2/fast
 SolidCompression=yes
 RestartApplications=no
-UninstallDisplayIcon={app}\runtime\python.exe
+SetupIconFile={#Payload}\app\rich.ico
+UninstallDisplayIcon={app}\app\rich.ico
 
 [Tasks]
-Name: desktopicon; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts"; Flags: unchecked
+Name: desktopicon; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts"
 
 [Dirs]
 Name: "{code:GetDataDirectory}"; Flags: uninsneveruninstall
@@ -40,13 +41,14 @@ Source: "{#Payload}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion r
 Source: "{#Payload}\app\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\doc-agent"; Filename: "{app}\runtime\python.exe"; Parameters: """{app}\app\launch.py"""; WorkingDir: "{app}\app"
+Name: "{group}\Project RICH"; Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\app\launch.py"" --desktop"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\rich.ico"
+Name: "{group}\Stop Project RICH"; Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\app\launch.py"" --stop"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\rich.ico"
 Name: "{group}\Data Folder"; Filename: "{code:GetDataDirectory}"
 Name: "{group}\Installation Guide"; Filename: "{app}\app\INSTALL.txt"
-Name: "{userdesktop}\Project RICH doc-agent"; Filename: "{app}\runtime\python.exe"; Parameters: """{app}\app\launch.py"""; WorkingDir: "{app}\app"; Tasks: desktopicon
+Name: "{userdesktop}\Project RICH Desktop"; Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\app\launch.py"" --desktop"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\rich.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\runtime\python.exe"; Parameters: """{app}\app\launch.py"""; WorkingDir: "{app}\app"; Description: "Launch doc-agent"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\app\launch.py"" --desktop"; WorkingDir: "{app}\app"; Description: "Launch Project RICH"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 Type: files; Name: "{app}\data-location.txt"
@@ -58,7 +60,7 @@ var
 procedure InitializeWizard;
 begin
   DataPage := CreateInputDirPage(wpSelectDir, 'Choose the data folder',
-    'Choose where doc-agent will keep its settings and documents.',
+    'Choose where Project RICH will keep its settings and documents.',
     'This folder holds uploads, results, lookup.xlsx and the document index. Setup keeps this folder when you uninstall.',
     False, '');
   DataPage.Add('');

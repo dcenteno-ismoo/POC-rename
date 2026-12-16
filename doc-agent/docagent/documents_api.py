@@ -1,7 +1,8 @@
 from pathlib import Path
 from fastapi import APIRouter,Depends,HTTPException,Request,Response
 from fastapi.responses import FileResponse,HTMLResponse
-from .document_auth import authorized,session_cookie,COOKIE
+from .document_auth import authorized
+from .access import COOKIE
 from .documents import DocumentLibrary
 from .library_api import store
 
@@ -16,9 +17,6 @@ def workspace():
 @router.post('/api/documents/session')
 def unlock(request: Request,response: Response):
     authorized(request)
-    from .demo import demo_mode
-    if demo_mode():return {'authorized':True,'demo':True}
-    response.set_cookie(COOKIE,session_cookie(),httponly=True,samesite='strict',secure=request.url.scheme=='https',max_age=8*3600,path='/')
     return {'authorized':True}
 
 @router.delete('/api/documents/session')

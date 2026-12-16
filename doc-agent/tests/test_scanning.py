@@ -119,6 +119,40 @@ class ScanTests(unittest.TestCase):
         for file in result['files']:
             document=self.store.get(file['document_id']);self.assertTrue(document['sources']);self.assertEqual(document['review_status'],'Pending')
 
+    def test_inventory_before_read_and_report_by_source_path(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        from docagent import files_api, inventory
+
+        self.text('=order.txt')
+        self.text('copy.txt')
+        (self.folder/'broken.pdf').write_bytes(b'%PDF-1.7')
+        with self.store.db() as db:
+            db.executemany('INSERT INTO tag_rules VALUES (?,?,?)', [
+                ('keyword', 'example', 'EX'), ('regex', r'PO-\d+', 'Order')])
+
+        def inspect_inventory(*args):
+            with self.store.db() as db:
+                rows = list(inventory.files(db))
+            self.assertEqual(len(rows), 3)
+            self.assertTrue(all(row['digest'] for row in rows))
+            return acquire(*args)
+
+        with patch('docagent.acquire.acquire', side_effect=inspect_inventory):
+            result = self.run_scan()
+        self.assertEqual(result['counts']['successful'], 2)
+        self.run_scan()
+        with patch.object(files_api, 'store', self.store):
+            report = load_workbook(BytesIO(files_api.report().body))
+        self.assertEqual(report['Summary']['B7'].value, 3)
+        rows = list(report['Files'].values)[1:]
+        self.assertEqual(len(set(row[7] for row in rows)), 3)
+        self.assertEqual(len(set(row[8] for row in rows)), 2)
+        self.assertEqual(report['Files']['A2'].data_type, 's')
+        self.assertEqual(set(rows[0][-1].split(', ')), {'EX', 'Order'})
+        self.assertEqual(rows[1][1], inventory.FAILED)
+        self.assertTrue(rows[1][6])
+
     def test_mid_scan_cancellation_and_stale_worker_fencing(self):
         self.text('a.txt');self.text('b.txt','PO-0002')
         job=self.engine.queue(self.source['id']);original=self.engine.file

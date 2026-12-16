@@ -2,8 +2,8 @@
 
 Open **Rules Builder** at `/rules` to edit, add, remove, and test rules with
 sample document text. **Test sample** uses the edits shown in the builder.
-**Save rules** writes them to `reference-rules.json`. If document access tokens
-are configured, unlock Documents before opening the builder.
+**Save rules** writes them to `reference-rules.json`. Unlock the workspace
+with the shared password to use the builder.
 
 In **Renamer**, expand a failed file and select **Map failed entry**. The Rules
 Builder opens in a new tab with the failure reason and available extracted text.

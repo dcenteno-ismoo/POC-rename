@@ -55,11 +55,13 @@ files, files with mixed headings, and unsupported formats are copied to
 
 ## Windows installer
 
-Copy `dist\DocAgent-Setup-x64.exe` to the destination Windows x64 PC and run it.
-Choose a program folder and a separate data folder, then open **doc-agent** from
-the **Project RICH doc-agent** Start menu group. The installer includes Python
-and OCR. The [installation guide](installer/INSTALL.txt) covers the lookup sheet,
-source folders, access tokens, and optional Ollama and LibreOffice setup.
+Copy `dist\Project-RICH-Setup-x64.exe` to the destination Windows x64 PC and run it.
+Choose separate program and data folders. Open **Project RICH Desktop** from
+the desktop or **Project RICH** from Start. Pick your source folders on first
+launch. Closing the window leaves scans running. Choose **Stop Project RICH**
+in Start to shut down. The installer includes Python and OCR.
+The [installation guide](installer/INSTALL.txt) covers the lookup sheet,
+source folders, workspace access, and optional Ollama and LibreOffice setup.
 
 To rebuild the installer, use Windows x64 with the Inno Setup 6 compiler and
 Python with pip 23.0 or newer. From `doc-agent`, run:
@@ -70,8 +72,58 @@ PowerShell -NoProfile -ExecutionPolicy Bypass -File .\installer\build-installer.
 
 Pass `-Compiler 'D:\Tools\Inno Setup 6\ISCC.exe'` if the compiler is in a
 custom location. The build downloads the runtime and Windows wheels and writes
-`dist\DocAgent-Setup-x64.exe`. Keep `installer\requirements-windows-x64.txt`
+`dist\Project-RICH-Setup-x64.exe`. Keep `installer\requirements-windows-x64.txt`
 in sync when updating app dependencies.
+
+## Search and scanned files
+
+The browser opens at `/search`. Anyone using the local app can see filenames,
+tags and matching text excerpts. Selecting another module prompts for the shared
+workspace password. Lock workspace signs the browser out. Restarting the server
+expires all sessions.
+
+1. Select **Set up folders** on the first Search page or open **Files**. Unlock
+   the workspace, browse or paste local or network folder paths, and save.
+   Registration is optional. Click Scan to start reading a registered source.
+   Saved roots are per workspace. A nonempty administrator setting overrides them.
+   Each scan inventories nested files before reading the saved copies sequentially.
+2. Open Files → File status to filter the last recorded state of each source path. Refresh during
+   a scan to see changes. Duplicate content shares a checksum and extracted text.
+3. Under Rename → Advanced settings → Tag rules, download the sample workbook. Use `keyword` for whole words
+   or `regex` for patterns. Both ignore case. Apply workbook replaces the rules
+   and tags existing text. A header-only sheet clears the rules.
+4. In Rename → Advanced settings → Rules Builder, name a rule and choose its document
+   type. Multiple rules can share a type. The first match in priority order
+   sets the filename and folder. Use the arrows to reorder rules.
+   Test rule accepts free text, one file, multiple files or a folder including
+   its subfolders. Tests use temporary inputs and do not create inventory rows.
+   Verify each proposed path and choose Confirm and save rules to save the
+   workspace configuration. A separate batch approval creates copies.
+   Drag fields, edit the form or
+   use the table. The default filename is `{date}_{original}` under `{year}/{type}`.
+   The original extension is preserved. Enter a slash between destination levels.
+   Check date shows dates in the indexed text and lets you correct the date or type
+   for this batch. Unresolved dates block patterns that need them. File creation
+   date is used only when you choose it. Extracted date variables use YYYY-MM-DD.
+5. Excel rules read an indexed XLSX or XLSM workbook using a cell, adjacent label,
+   or unique row match against headers in row 1. Formulas need cached values.
+   Interactive workbooks are limited to 150,000 cells and 256 columns per sheet.
+   Lookup maps use an uploaded XLSX with unique, nonblank headers in row 1.
+6. Save rules persists variables, patterns, maps and conditional tag definitions
+   locally. It also updates search tags for the indexed documents. Save again after
+   a scan to apply conditional tags to new files. Workbook keyword and regex
+   rules apply automatically during scanning.
+7. Open Rename → New batch. Choose pending files or failed renames,
+   optionally name the batch, then select Create and review. The default limit
+   is 50. Adjust it under Rename → Advanced settings → Batch size (1 to 1,000). Drafts
+   reserve their files until approved or discarded. Unapproved files remain
+   in the draft. Reopening uses the latest saved rules and maps.
+   Check the batch preview. Deselect files to exclude them. Only ready rows appear
+   in the approval dialog. Approve batch creates verified copies under `out/Docs`
+   without overwriting existing files. Refresh the page after a scan or to retry
+   failures. Sources are unchanged.
+8. Export all to Excel downloads status counts and a row for every recorded source
+   path, including errors. Created By uses embedded author metadata when present.
 
 ## Run from source (Windows PowerShell)
 
@@ -79,9 +131,7 @@ From the Project RICH repository root, start the web app with Python installed:
 
 ```powershell
 Set-Location '.\POC-rename\doc-agent'
-$env:DOCAGENT_DOCUMENTS_TOKEN = 'documents'
 $env:DOCAGENT_SOURCE_ROOTS = ConvertTo-Json -InputObject @((Join-Path $PWD.Path 'demo-training-samples'), '\\NAS\Engineering') -Compress
-$env:DOCAGENT_SOURCES_ADMIN_TOKEN = 'admin'
 .\start.bat
 ```
 
@@ -104,19 +154,6 @@ If Ollama is not running, start `ollama serve` in a separate PowerShell window
 and leave it open. To choose another installed model, set `$env:DOCAGENT_AI_MODEL`
 before running the launcher.
 
-### Start the token-free local demo
-
-After the Ollama setup above, run from `doc-agent`:
-
-```powershell
-.\start-demo.bat
-```
-
-This launcher sets `DOCAGENT_DEMO_MODE=1` and skips document, source, and export
-token checks. Source scans still require configured allowed roots and are read-only.
-To return to token checks, stop the demo and run the standard or local AI launcher
-with `$env:DOCAGENT_DEMO_MODE = '0'` in the same PowerShell session.
-
 Assistant phrase searches group matches by canonical file, count exact case-insensitive
 phrase occurrences across stored passages, and show the top three documents. Document
 lists also show at most three distinct files; record totals/comparisons remain separate.
@@ -125,14 +162,12 @@ All workspaces share one navigation/header renderer (`docagent/ui.py`) and commo
 styles (`docagent/static/app.css`): Sources, Documents, Upload & Review, AI Training,
 AI Assistant and Renamer. Page templates retain their workflow-specific controls.
 After code updates, restart using the same configured launcher/environment so
-document/source access tokens and allowed roots are retained.
+allowed roots are retained.
 
 ### Unified Documents
 
 Visit `/documents` for full-text search across canonical uploads and indexed Sources,
-with metadata/source/date filters, evidence snippets and a document inspector. Configure
-`DOCAGENT_DOCUMENTS_TOKEN` or use the Sources administrator token to unlock document
-access. Search is independent of the AI Assistant. See [DOCUMENTS.md](DOCUMENTS.md)
+with metadata/source/date filters, evidence snippets and a document inspector. Search is independent of the AI Assistant. See [DOCUMENTS.md](DOCUMENTS.md)
 for authorization, additive indexing migrations, source provenance and validation.
 
 ### Project Sources
@@ -142,7 +177,7 @@ and network/NAS folder registrations. Use **Scan Source** or **Scan All Enabled 
 for explicit read-only discovery and indexing, with incremental/full modes, per-file
 results, cancellation and restart recovery. Source documents are never modified.
 Management requires `DOCAGENT_SOURCE_ROOTS` (a JSON array of allowed
-absolute roots) and `DOCAGENT_SOURCES_ADMIN_TOKEN`, both configured on the server.
+absolute roots) configured on the server.
 There is no unrestricted default root. See [SOURCES.md](SOURCES.md) for configuration,
 security boundaries, migration details, and the Rescon demo checklist.
 
@@ -160,7 +195,7 @@ IDs, excerpts, locations and file links; unreviewed information is explicitly fl
 Training examples and notes are not company-policy authority. Lists/counts/amounts
 use deterministic operations; Ollama only explains bounded evidence and cannot run
 tools, SQL or document instructions. Existing conversation history stays separate
-from evidence. Restart using your existing token/allowed-root configuration after updating.
+from evidence. Restart using your existing allowed-root configuration after updating.
 
 ### Engineering document library
 
@@ -225,7 +260,6 @@ Configure these environment variables on the server before starting:
 $env:DOCAGENT_AI_URL = 'https://YOUR-PROVIDER/chat/completions'
 $env:DOCAGENT_AI_MODEL = 'YOUR-MODEL'
 $env:DOCAGENT_AI_KEY = 'YOUR-SERVER-KEY'
-$env:DOCAGENT_EXPORT_TOKEN = 'YOUR-PRIVATE-EXPORT-TOKEN'
 .\start.bat
 ```
 
@@ -261,9 +295,7 @@ Run upload progress checks with `node tests/progress.cjs`.
 
 Review fields and line items in the JSON editor; every populated value requires raw
 text and valid evidence. Verified is explicit human approval, not engineering certification.
-Export uses `GET /api/library-export` with the `X-Export-Token` header (the UI supplies
-this from the token input). Only Verified records with saved reviews and model output
-are exported. Reviewer names are self-reported: this existing localhost app has no user
+After unlocking, use `GET /api/library-export` to export verified records with saved reviews and model output. Reviewer names are self-reported: this existing localhost app has no user
 authentication system. Keep the existing localhost binding; multi-user deployment
 requires authentication and authorization before exposing the service.
 

@@ -13,3 +13,4 @@ python-multipart>=0.0.9
 rapidocr>=3.0
 onnxruntime>=1.18
 rapidfuzz>=3.0
+regex==2026.9.29
