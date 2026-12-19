@@ -12,16 +12,60 @@
  <template v-if="viewer.data">
   <div class="tabs">
    <button :class="{selected:viewer.tab==='text'}" @click="viewer.tab='text'">View content</button>
+   <button v-if="viewer.data.document" :class="{selected:viewer.tab==='details'}" @click="viewer.tab='details'">Document details</button>
    <button :class="{selected:viewer.tab==='locations'}" @click="viewer.tab='locations'">Locations ({{viewer.data.locations.length}})</button>
   </div>
   <section v-if="viewer.tab==='text'">
    <div class="row">
     <a v-if="viewer.data.document" class="btn" :href="'/api/documents/'+encodeURIComponent(viewer.data.document)+'/original'" target="_blank" rel="noopener">Open saved copy ↗</a>
     <button v-if="viewer.data.text" @click="copyValue(viewer.data.text,'Text')">Copy text</button>
-    <a v-if="viewer.data.document" class="link" :href="'/documents?document='+encodeURIComponent(viewer.data.document)" target="_blank" rel="noopener">Document details ↗</a>
    </div>
    <p class="muted">Text captured during indexing. The source file may have changed since the last scan.</p>
    <pre class="indexed-text">{{viewer.data.text || 'No extracted text available.'}}</pre>
+  </section>
+  <section v-else-if="viewer.tab==='details'" class="doc-details">
+   <p v-if="viewer.loadingDetails" role="status">Loading document details…</p>
+   <p v-else-if="viewer.detailError" class="error" role="alert">{{viewer.detailError}}</p>
+   <template v-else-if="viewer.details">
+    <div v-if="viewer.data.fields?.length" class="table"><table><thead><tr><th>Saved field</th><th>Value</th><th>Status</th><th>Evidence</th></tr></thead><tbody><tr v-for="f in viewer.data.fields"><td>{{f.name}} · v{{f.version}}<small>{{f.source}}</small></td><td>{{f.value}}</td><td>{{f.state}}</td><td>{{f.evidence}}</td></tr></tbody></table></div>
+    <div class="bar"><h3>{{viewer.details.type || viewer.details.category}} <span v-if="viewer.details.typeCode" class="badge">{{viewer.details.typeCode}}</span></h3>
+     <div class="row"><span class="badge">{{viewer.details.processing_status}}</span><span class="badge">{{viewer.details.review_status}}</span></div>
+    </div>
+    <p v-if="viewer.details.error" class="error">{{viewer.details.error}}</p>
+    <dl>
+     <dt>References</dt><dd>{{viewer.details.reference_numbers.join(', ') || '—'}}</dd>
+     <dt>Document dates</dt><dd>{{viewer.details.dates.join(', ') || '—'}}</dd>
+     <dt>Companies</dt><dd>{{viewer.details.companies.join(', ') || '—'}}</dd>
+     <dt v-if="viewer.details.confidence!=null">OCR confidence</dt><dd v-if="viewer.details.confidence!=null">{{Math.round(viewer.details.confidence*100)}}%</dd>
+    </dl>
+    <p v-for="flag in viewer.details.quality_flags" class="notice">{{flag}}</p>
+    <details v-for="(part,i) in viewer.details.extraction?.segments" :key="i" :open="i===0">
+     <summary>{{part.category || 'Extracted fields'}} · Part {{i+1}}</summary>
+     <dl><template v-for="(field,key) in part.fields">
+      <template v-if="field"><dt>{{key.replaceAll('_',' ')}}</dt><dd>{{field.normalized || field.raw}} <small>{{field.flags?.join(', ')}}</small></dd></template>
+     </template></dl>
+     <article v-for="(item,n) in part.line_items" class="panel">
+      <strong>Line item {{n+1}}</strong>
+      <dl><template v-for="(field,key) in item">
+       <template v-if="field"><dt>{{key.replaceAll('_',' ')}}</dt><dd>{{field.normalized || field.raw}}</dd></template>
+      </template></dl>
+     </article>
+    </details>
+    <details v-if="viewer.details.original_url && viewer.details.filename.toLowerCase().endsWith('.pdf')">
+     <summary>PDF preview</summary>
+     <iframe loading="lazy" sandbox="" title="Original PDF" :src="viewer.details.original_url"></iframe>
+    </details>
+    <details v-if="viewer.details.filename.toLowerCase().endsWith('.xlsx') && viewer.details.sources.length">
+     <summary>Spreadsheet preview</summary>
+     <div class="table"><table><thead><tr><th>Sheet</th><th>Cells</th><th>Saved values</th></tr></thead>
+      <tbody><tr v-for="source in viewer.details.sources.slice(0,1000)" :key="source.id">
+       <td>{{source.location?.sheet}}</td><td>{{source.location?.cells?.join(', ')}}</td><td>{{source.text}}</td>
+      </tr></tbody></table></div>
+     <small v-if="viewer.details.sources.length>1000">Showing the first 1,000 entries. Open the saved copy to see the full workbook.</small>
+    </details>
+    <details><summary>Document identifiers</summary><dl><dt>Document ID</dt><dd>{{viewer.details.id}}</dd><dt>Checksum</dt><dd>{{viewer.details.hash}}</dd></dl></details>
+    <a v-if="viewer.details.original_url" class="btn" :href="viewer.details.original_url" target="_blank" rel="noopener">Open saved copy ↗</a>
+   </template>
   </section>
   <section v-else>
    <p v-if="!viewer.data.locations.length">This document has no tracked source folder. Use View content to access the indexed copy.</p>

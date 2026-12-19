@@ -13,7 +13,16 @@ export function start(data,viewFile,refresh,batch=null,openTester=null){
  const settings=data.settings||{}
  const sheets={}
  const mapping=settings.mapping||{}
- const types=['Purchase order','Sales order','RFQ','Quotation','Invoice','Other']
+ let typeCodes=data.types
+ const types=Object.keys(typeCodes)
+ function updateTypes(next){
+  if(typeCodes===next.types)return
+  typeCodes=next.types
+  for(const key of next.extraFields||[])names['batch.'+key]='Excel · '+key
+  types.splice(0,types.length,...Object.keys(typeCodes))
+  const updated=new Map(next.files.map(f=>[f.id,f.type]))
+  for(const file of relatedFiles)if(updated.has(file.id))file.type=updated.get(file.id)
+ }
  const defaults=types.map(type=>({type,keyword:'',tag:'',dateSource:'date',format:'YYYY-MM-DD',
   filename:'{date}_{original}',folder:'{year}/{type}'}))
  const patterns=(settings.patterns?.length?settings.patterns:defaults).map(rule=>({...rule,name:rule.name||rule.type}))
@@ -38,10 +47,13 @@ function show(title,html) {
 function table(headers,rows){
  return '<div class="table"><table><thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
 }
-const dateFields={date:'Document date',due:'Due date',created:'File creation date'}
+const dateFields={date:'Document date',due:'Due date',created:'File creation date',creationDate:'Creation date (Excel rules)'}
 const formats=['YYYY-MM-DD','YYYYMMDD','MMDDYYYY','DD-MM-YYYY']
 const names={po:'PO number',so:'SO number',rfq:'RFQ number',client:'Client name',clientCode:'Client code',supplier:'Supplier name',supplierCode:'Supplier code',date:'Selected date',year:'Year',month:'Month',tag:'Tag',keyword:'Keyword',type:'Document type',original:'Original name'}
-Object.assign(names,{currentFolder:'Current folder',projectId:'Project ID',material:'Material',materialCode:'Material code'})
+Object.assign(names,{typeCode:'Document type code',currentFolder:'Current folder',projectId:'Project ID',material:'Material',materialCode:'Material code'})
+names.creationDate='Creation date (Excel rules)'
+for(const key of data.fields||[])names['field.'+key]='Saved · '+key
+for(const key of data.extraFields||[])names['batch.'+key]='Excel · '+key
 for(const key of Object.keys(mapping)){
  names[key]=key+' name'
  names[key+'Code']=key+' code'
@@ -152,7 +164,8 @@ function similarity(a,b){
 function contextFor(file,raw=false){
  const mapped=mappedValues(file)
  const values={...file,...mapped,originalPO:file.po,client:mapped.client||file.client,supplier:mapped.supplier||file.supplier,text:fileText(file),original:file.file.slice(0,file.file.lastIndexOf('.')),
-  year:file.date?.slice(0,4),month:file.date?.slice(5,7)}
+  typeCode:typeCodes[file.type]||'',year:file.date?.slice(0,4),month:file.date?.slice(5,7)}
+ for(const [k,v] of Object.entries(file.processed||{}))values['field.'+k]=v
  if(!raw){
   const tags=tagsFor(file)
   values.tag=tags[0]||''
@@ -919,17 +932,19 @@ function mappedValues(sample){
   values[key]=matches.length===1?matches[0][link.name]:''
   values[key+'Code']=matches.length===1?matches[0][link.code]:''
  }
+ if(sample.batchClient)values.clientCode=sample.batchClient
  return values
 }
 function dateSources(){
  const sources={...dateFields}
+ for(const key of data.dateFields||[])sources['saved:'+key]='Saved · '+key
  for(const [key,v] of variables)if(v.source==='Excel workbook')sources['excel:'+key]='Excel · '+key
  for(const key of extractionRules.keys())sources['field:'+key]='Extracted · '+key
  return sources
 }
 function chosenDate(file,source){
  const [kind,key]=source.split(':')
- const value=kind==='excel'?excelValue(file,variables.get(key)).value:
+ const value=kind==='saved'?file.processed?.[key]:kind==='excel'?excelValue(file,variables.get(key)).value:
   kind==='field'?extractedValue(file,key).value:file[source]
  if(!/^\d{4}-\d{2}-\d{2}$/.test(value)||!Number.isFinite(Date.parse(value)))return ''
  return new Date(value).toISOString().startsWith(value)?value:''
@@ -944,7 +959,7 @@ let selectedRule=0, targetField='filename'
 const baseFolder=escapeText(data.root)
 const fields={name:'Rule name',keyword:'Contains keyword',tag:'Has tag',filename:'Filename',folder:'Destination folder'}
 function matchRule(sample,tags){
- return patterns.find(rule=>(rule.type===anyType||rule.type===sample.type)&&
+ return patterns.find(rule=>rule.enabled!==false&&(!rule.source||rule.source===sample.sourceId)&&(rule.type===anyType||rule.type===sample.type)&&
   sample.text.toLowerCase().includes(rule.keyword.trim().toLowerCase())&&
   (!rule.tag.trim()||tags.some(tag=>tag.toLowerCase()===rule.tag.trim().toLowerCase()))&&
   passes(rule.renameWhen,sample)&&passes(rule.folderWhen,sample))
@@ -971,7 +986,8 @@ function testSamples(samples,override){
 function evaluateRules(inputs=examples){
  const seen=new Map()
  return inputs.map(sample=>{
-  const row={id:sample.id,digest:sample.digest,state:sample.state,file:sample.file,filename:'',folder:'',error:''}
+  const row={id:sample.id,digest:sample.digest,revision:sample.revision,state:sample.state,file:sample.file,filename:'',folder:'',error:''}
+  if(sample.ambiguous){row.error='Verify related file in Data Extraction';return row}
   if(omitted.has(sample.id)){row.error='Excluded';return row}
   const tags=tagsFor(sample)
   const rule=matchRule(sample,tags)
@@ -980,9 +996,17 @@ function evaluateRules(inputs=examples){
   const {client,supplier,...documentFields}=sample
   const [year,month,day]=chosenDate(sample,rule.dateSource).split('-')
   const date=year?rule.format.replace('YYYY',year).replace('MM',month).replace('DD',day):''
-  const values={...documentFields,client,supplier,tag:tags[0]||'',...mappedValues(sample),
+  const values={...documentFields,client,supplier,tag:tags[0]||'',...mappedValues(sample),typeCode:typeCodes[sample.type]||'',
     date,year,month,original:sample.file.slice(0,sample.file.lastIndexOf('.'))}
   row.details=['Rule · '+rule.name,dateSources()[rule.dateSource]+' · '+(date||'Missing or ambiguous')]
+  for(const [key,value] of Object.entries(sample.processed||{})){
+   values['field.'+key]=value
+   row.details.push(key+' · '+value)
+  }
+  for(const [key,value] of Object.entries(sample.batchFields||{})){
+   row.details.push(key+' · '+value)
+   values['batch.'+key]=value
+  }
   if(tags.length)row.details.push('Tags · '+tags.join(', '))
   for(const key of ['client','supplier','material'])if(sample[key])row.details.push(sample[key]+(values[key+'Code']?' · '+values[key+'Code']:''))
   row.reviews=[]
@@ -1097,7 +1121,7 @@ function bindDrag(){
 function updatePreview(){
  const rows=evaluateRules()
  $('rulePreview').innerHTML=table(['Indexed file · include','Proposed filename','Destination under output root','Checks'],rows.map((row,i)=>[
-  '<label><input type="checkbox" data-include="'+i+'" '+(omitted.has(row.id)?'':'checked')+'> '+escapeText(row.file)+'</label><small>'+escapeText(examples[i].path)+'</small><div class="row file-tools"><button data-content="'+i+'">View content</button><button data-locate="'+i+'">File locations</button></div><button data-inspect="'+i+'">'+examples[i].type+' · Check date</button>'+(row.details||[]).map(text=>'<small>'+escapeText(text)+'</small>').join(''),
+  '<label><input type="checkbox" data-include="'+i+'" '+(omitted.has(row.id)?'':'checked')+'> '+escapeText(row.file)+'</label><small>'+escapeText(examples[i].path)+'</small><div class="row file-tools"><button data-content="'+i+'">View content</button><button data-locate="'+i+'">File locations</button></div><button data-inspect="'+i+'">'+escapeText(examples[i].type)+' · Check date</button>'+(row.details||[]).map(text=>'<small>'+escapeText(text)+'</small>').join(''),
   escapeText(row.filename||'—'),escapeText(row.folder||'—'),escapeText(row.error||'Ready')+
   (row.reviews||[]).map((lookup,j)=>'<div><button data-row="'+i+'" data-review="'+j+'">'+(lookup.value?'Change':'Review')+' '+lookup.key+'</button></div>').join('')]))
  document.querySelectorAll('[data-include]').forEach(el=>el.onchange=()=>{
@@ -1128,7 +1152,7 @@ function preview(){
 function ruleBuilder(){
  const current=patterns[selectedRule]
  const picker=choice('Rule','ruleType',Object.fromEntries(patterns.map((rule,i)=>[String(i),(i+1)+'. '+rule.name])),String(selectedRule))
- const scope=choice('Document type','ruleScope',choicesOf(anyType,...types),current.type)
+ const scope=choice('Document type','ruleScope',choicesOf(anyType,...types,current.type),current.type)
  function conditionButton(key,title){
   const tree=current[key]
   const label=tree?(tree.join==='AND'?'All':'Any')+' of '+tree.items.length+' conditions':'Add conditions'
@@ -1140,7 +1164,7 @@ function ruleBuilder(){
   '<button id="deleteRule" '+(patterns.length===1?'disabled':'')+'>Remove</button>'+
   '<button class="solid" id="testRule">Test rule</button></div>'+
   '<small>Rules run from top to bottom. The first match sets both the filename and destination.</small>'+
-  '<div class="rule-config">'+inputLabel('name')+scope+inputLabel('keyword')+inputLabel('tag')+'</div>'+
+  '<div class="rule-config">'+inputLabel('name')+scope+choice('Source folder','ruleSource',{'':'All sources',...data.sources},current.source||'')+choice('Status','ruleEnabled',{on:'Enabled',off:'Disabled'},current.enabled===false?'off':'on')+inputLabel('keyword')+inputLabel('tag')+'</div>'+
   '<div class="condition-pair">'+conditionButton('renameWhen','Filename conditions')+conditionButton('folderWhen','Folder conditions')+'</div>'
  let editor='<div class="dateSettings">'+dateOptions(selectedRule)+'</div>'
  const palette=[...Object.keys(names).map(key=>'{'+key+'}'),'_','-','/']
@@ -1178,6 +1202,8 @@ function ruleBuilder(){
    patterns.splice(selectedRule,1);selectedRule+=step;patterns.splice(selectedRule,0,current);ruleBuilder()
   }
  }
+ $('ruleSource').onchange=e=>{current.source=e.target.value;ruleBuilder()}
+ $('ruleEnabled').onchange=e=>{current.enabled=e.target.value==='on';ruleBuilder()}
  $('ruleScope').onchange=e=>{current.type=e.target.value;ruleBuilder()}
  $('advanced').onclick=()=>advanced()
  $('addVar').onclick=()=>advanced('')
@@ -1242,7 +1268,7 @@ function reviewBatch(){
   dialog.oncancel=e=>e.preventDefault()
   $('closeBuilder').disabled=true
   try{
-   const results=await post('batch',{draft:batch.id,items:items.map(({id,digest,state,folder,filename})=>({id,digest,state,folder,filename}))})
+   const results=await post('batch',{draft:batch.id,items:items.map(({id,digest,state,folder,filename,revision})=>({id,digest,state,folder,filename,revision}))})
    const counts=['Succeeded','Failed','Skipped'].map(status=>{
     const count=results.filter(result=>result.status===status).length
     return '<span class="badge outcome-'+status+'">'+count+' '+status.toLowerCase()+'</span>'
@@ -1259,5 +1285,5 @@ function reviewBatch(){
   finally{dialog.oncancel=null;$('closeBuilder').disabled=false}
  }
 }
-return {ruleBuilder,mapPage,preview,testSamples,saveSettings}
+return {ruleBuilder,mapPage,preview,testSamples,saveSettings,updateTypes}
 }

@@ -1,6 +1,19 @@
 const fileDialog=ref(null)
 const viewer=reactive({data:null,tab:'text',locked:false,password:'',error:'',message:'',busy:false})
 let detailRequest=0
+watch([()=>viewer.tab,()=>viewer.data],async ([tab,data],previous,onCleanup)=>{
+ viewer.details=null
+ viewer.detailError=''
+ if(tab!=='details'||!data?.document)return
+ let active=true
+ onCleanup(()=>{active=false})
+ viewer.loadingDetails=true
+ try{
+  const row=await api('/api/documents/'+encodeURIComponent(data.document))
+  if(active)viewer.details=row
+ }catch(e){if(active)viewer.detailError=e.message}
+ finally{if(active)viewer.loadingDetails=false}
+})
 async function viewFile(id,kind='file',tab='text'){
  const seq=++detailRequest
  Object.assign(viewer,{id,kind,tab,data:null,busy:true,locked:false,password:'',message:'',error:''})

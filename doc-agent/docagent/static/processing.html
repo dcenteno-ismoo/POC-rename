@@ -1,0 +1,177 @@
+<div class="bar">
+ <div><h1>{{title}}</h1><p class="muted">{{intro}}</p></div>
+ <div class="row" v-if="home"><button @click="pauseAll">{{allPaused?'Resume lanes':'Pause lanes'}}</button><a class="btn solid" href="/sources">Start scan →</a></div>
+ <div v-else class="row"><a v-if="group==='classify'" class="btn" href="/files#classification">Document type rules</a>
+ <button v-if="tab!=='Variables'" class="solid" :disabled="!info" @click="edit()">+ Add {{noun}}</button></div>
+</div>
+<p class="error" v-if="error&&!editing" role="alert">{{error}}</p><p class="notice" v-if="notice" role="status">{{notice}}</p>
+<section v-if="info" class="flow-strip">
+ <a href="/sources#activity"><span>Scan &amp; index</span><b>{{info.files}}</b><small>Files indexed</small></a>
+ <a v-for="l in ordered" :href="urls[l.lane]" :class="{focus:!home&&scope.includes(l.lane)}"><span>{{l.title}}</span>
+ <b>{{(l.counts.Matched||0)+(l.counts.Verified||0)}}</b><small>{{l.paused?'Paused':(l.counts.Queued||0)+' queued'}}</small></a>
+</section>
+<template v-if="home&&info">
+ <div class="panel"><div class="bar"><h2>Processing lanes</h2>
+  <div class="row">
+   <label class="row"><input type="checkbox" v-model="showAdvanced">Show Advanced</label>
+   <a class="btn" href="/api/files/report">Export status to Excel</a>
+  </div>
+ </div>
+ <p class="muted">Scan and OCR count files. Other lanes count field evaluations. Manual queues wait for Run queued. Pausing lets current work finish.</p>
+ <div class="flow-lane"><div class="grow"><h3>Scan &amp; index</h3><small>{{info.speed?.root||'One source at a time'}}</small></div>
+ <div v-if="info.speed"><small>Average scan speed · {{info.speed.status}}</small><strong class="scan-rate">{{scanSpeed(info.speed)}}</strong><small v-if="info.speed.speed_estimated">Estimated · may include pauses</small></div><a href="/sources" class="btn">Manage sources</a></div>
+ <div v-for="s in info.scans" class="flow-lane"><span class="grow">{{s.root}} · {{s.status}}</span>
+ <button v-if="s.status!=='Pausing'" @click="scanAction(s)">{{s.status==='Paused'?'Continue':'Pause scan'}}</button></div>
+ <div class="flow-lane" v-for="l in ordered">
+  <div class="grow"><h3>{{l.title}}</h3><small>{{metrics(l)}}</small>
+  <progress :max="total(l)||1" :value="total(l)-(l.counts.Queued||0)"></progress></div>
+  <label>Trigger<select :value="l.auto" @change="configure(l,'auto',+$event.target.value)"><option value="1">Automatic</option><option value="0">Manual</option></select></label>
+  <label v-if="showAdvanced">Workers<select :value="l.workers" @change="configure(l,'workers',+$event.target.value)"><option v-for="n in 6">{{n}}</option></select></label>
+  <div class="row"><button @click="configure(l,'paused',+!l.paused)">{{l.paused?'Resume':'Pause'}}</button>
+  <button @click="control(l,'run')" :disabled="!l.counts.Queued">Run queued</button>
+  <button v-if="l.lane" @click="control(l,'retry')" :disabled="!l.counts.Failed&&!l.counts.Waiting&&!l.counts.Review">Retry</button>
+  <a :href="urls[l.lane]" class="btn">Inspect</a></div>
+ </div>
+ <div class="flow-lane"><div class="grow"><h3>Rename</h3><small>{{info.eligible}} read files pending rename or retry · Approval required</small></div><a class="btn solid" href="/files">Review batches →</a></div>
+ </div><small><span v-if="showAdvanced">OCR worker count applies to the next scan or continuation. </span>Use Files to retry failed reads. Related values update as new matches arrive.</small>
+</template>
+<template v-if="!home&&info">
+ <div class="tabs"><button v-for="t in tabs" :class="{selected:tab===t}" @click="switchTab(t)">{{t}}</button></div>
+ <div v-if="defs">
+ <div class="bar"><h2>{{tab}}</h2><div class="row"><a v-if="group!=='link'" href="/api/files/classification/template" class="btn">Excel template</a><a href="/processing" class="btn">Processing settings</a></div></div>
+ <div class="field-start" v-if="group==='extract'">
+ <article><h3>General fields</h3><p>Look for a value in every file, such as a document date.</p><div class="row"><button @click="edit()">+ Add general field</button><button class="plain" @click="starter('date')">Try document date</button></div></article>
+ <article><h3>By classification</h3><p>Only look for a value when a rule matches, such as a total on a quotation.</p><div class="row"><button @click="edit(null,true)">+ Add conditional field</button><button class="plain" @click="starter('total')">Try quotation total</button></div></article>
+ </div>
+ <div class="row rule-examples"><strong>Start with an example</strong>
+ <button v-if="group==='extract'" @click="starter('folder')">Project from parent folder</button>
+ <template v-if="group==='classify'"><button @click="starter('label')">Department from folder</button><button @click="starter('adjacent')">Check for a nearby PO</button></template>
+ <button v-if="group==='link'" @click="starter('sibling')">Find an order in a nearby folder</button>
+ <a class="plain" v-else href="/extraction#related">Get values from another file →</a></div>
+ <div v-if="!visible.length&&group!=='extract'" class="empty"><h2>No {{noun}}s yet</h2><p>{{group==='link'?'Find the other file by folder or shared field, then choose a value to retrieve.':'Add a field to process documents that have already been read.'}}</p><button @click="edit()">+ Add {{noun}}</button></div>
+ <template v-for="section in groups"><h3 v-if="section.label&&section.fields.length">{{section.label}}</h3>
+ <div v-if="section.fields.length" class="table"><table><thead><tr><th>Field</th><th>Source</th><th>Rule</th><th>Version</th><th>Actions</th></tr></thead><tbody>
+ <tr v-for="r in section.fields"><td><strong>{{r.name}}</strong><small>{{r.dtype}} · {{r.enabled?'Enabled':'Disabled'}}</small></td><td>{{sourceName(r.source)}}<small>{{applies(r)}}</small></td>
+ <td>{{describe(r)}}<small>{{info.lanes[r.lane].title}}</small><small v-if="r.needs.length">Uses {{r.needs.join(', ')}}</small></td><td>v{{r.version}}</td><td><div class="row"><button @click="edit(r)">Edit &amp; test</button><button v-if="r.enabled" @click="control(r,'reprocess')">Reprocess</button></div></td></tr>
+ </tbody></table></div></template><p class="muted" v-if="visible.length">Saved fields are available in Search and in Rename as {field.Name}. Verified results are protected from automatic reprocessing.</p>
+ </div>
+ <template v-else>
+ <p class="muted">{{group==='link'?'Related files':group==='extract'?'Data extraction':'Classification'}} · {{coverage?'Select files to limit the next test or backfill.':'Queued results wait for completed inputs and an active lane.'}}</p><div class="bar"><div class="row"><input type="search" placeholder="Filter by filename" v-model="query" @input="reloadJobs">
+ <select v-if="!coverage" v-model="status" @change="reloadJobs"><option value="">All statuses</option><option v-for="s in statuses">{{s}}</option></select></div>
+ <div class="row"><small v-if="selected.length">{{selected.length}} selected</small><button v-if="selected.length" @click="selected=[]">Clear selection</button><button @click="load">Refresh</button><a href="/processing" class="btn">Manage queues</a></div></div>
+ <div v-if="coverage" class="table"><table><thead><tr><th>File</th><th>Applied / applicable</th><th>Queued</th><th>No match</th><th>Needs attention</th></tr></thead><tbody>
+ <tr v-for="j in rows"><td><div class="row"><input type="checkbox" v-model="selected" :value="j.file"><button class="plain" @click="viewFile(j.file,'file','details')">{{j.relative}}</button></div><small>{{j.root}}</small></td><td>{{j.applied||0}} / {{j.total-(j.excluded||0)}}</td><td>{{j.pending||0}}</td><td>{{j.unmatched||0}}</td><td>{{j.review||0}}</td></tr></tbody></table></div>
+ <div v-else class="table"><table><thead><tr><th>File</th><th>Field</th><th>Result</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+ <tr v-for="j in rows"><td><button class="plain" @click="viewFile(j.file)">{{j.relative}}</button><small>{{j.root}}</small></td><td>{{j.name}}<small v-if="j.version">v{{j.version}}</small></td><td>{{j.value}}<small>{{j.evidence}}</small></td><td><span class="badge">{{j.state}}</span></td>
+ <td><button v-if="!['Queued','Not applicable'].includes(j.state)" @click="review(j)">{{j.state==='Verified'?'Inspect':'Review'}}</button></td></tr>
+ </tbody></table></div>
+ <div class="bar"><span v-if="!rows.length">No matching files.</span><small v-else>Showing {{offset+1}}–{{offset+rows.length}}</small><div class="row"><button :disabled="!offset" @click="page(-50)">Previous</button><button :disabled="!more" @click="page(50)">Next</button></div></div>
+ </template>
+</template>
+<dialog class="field-editor" ref="drawer" @close="editing=false;error=''">
+ <div class="bar"><h2>{{job?'Review result':(draft.version?'Edit ':'Add ')+noun}}</h2><button @click="drawer.close()">Close</button></div>
+ <template v-if="job">
+  <h3>{{job.name}} · {{job.relative}}</h3><p>{{job.state}} · {{job.evidence}}</p>
+  <button @click="viewFile(job.file)">Read original text</button>
+  <template v-if="job.lane===3"><p>Verify one matching source. Refine the rule if there are more than 50 matches.</p>
+  <div class="panel" v-for="m in candidates"><label class="row"><input type="radio" :value="m.id" v-model="job.related">{{m.relative}} · {{m.value||'Missing field'}}</label><small>{{m.root}}</small><button class="plain" @click="viewFile(m.id)">Inspect file</button></div></template>
+  <label v-else>Confirmed value<input v-model="job.value"></label>
+  <div class="row"><button class="solid" @click="verify(false)">Verify</button><button @click="verify(true)">Reset and queue</button></div>
+ </template>
+ <form v-else-if="editing&&info" class="stack" @submit.prevent="save">
+  <div class="split"><label>{{group==='link'?'Returned variable name':'Field name'}}<input required maxlength="64" :readonly="!!draft.version" v-model.trim="draft.name" :placeholder="example"></label>
+  <label>Data type<select v-model="draft.dtype"><option v-for="t in ['Text','Number','Date','Boolean']">{{t}}</option></select></label></div>
+  <small v-if="draft.dtype==='Date'">Use YYYY-MM-DD for dates.</small>
+  <div class="rule-section">
+   <h3>1. Which files should this run on?</h3>
+   <label>Source<select v-model="draft.source"><option value="">All sources</option><option v-for="s in info.sources" :value="s.id">{{s.name}}</option></select></label>
+   <template v-if="group!=='link'&&draft.name!=='Document Type'">
+    <label>Apply to<select :value="mode" @change="setMode($event.target.value)">
+     <option value="all">Every file in this source</option><option value="type">A specific document type</option><option value="custom">Files that meet my conditions</option>
+    </select></label>
+    <label v-if="mode==='type'">Document type<select required v-model="draft.when[0].value"><option disabled value="">Choose a type</option><option v-for="t in types">{{t}}</option></select></label>
+    <template v-if="mode==='custom'">
+     <label v-if="draft.when.length>1">Include files that match<select v-model="draft.whenJoin"><option value="AND">All conditions (AND)</option><option value="OR">Any condition (OR)</option></select></label>
+     <div class="flow-check" v-for="(c,i) in draft.when">
+      <label>Look at<select v-model="c.field" @change="resetInput(c)"><option v-for="n in available" :value="n">{{fieldLabel(n)}}</option></select></label>
+      <label>Check<select v-model="c.op"><option v-for="op in operators" :value="op">{{operatorLabel[op]}}</option></select></label>
+      <label v-if="c.op!=='exists'">Value<input required v-model="c.value" :list="c.field==='Document Type'?'doc-types':null" :placeholder="neighbors[c.field]?'e.g. PO-':'Enter a value'"></label>
+      <button type="button" v-if="draft.when.length>1" @click="draft.when.splice(i,1)">Remove</button>
+     </div>
+     <button type="button" @click="draft.when.push(simpleCheck())">+ Add condition</button>
+    </template>
+    <small v-if="mode!=='all'">Files outside these conditions are marked “Not applicable”. They don’t count as missing values.</small>
+   </template>
+   <label v-if="group==='link'">Current document type<input v-model.trim="draft.currentType" placeholder="Any type" list="doc-types"></label>
+   <datalist id="doc-types"><option v-for="t in types">{{t}}</option></datalist>
+   <label class="row"><input type="checkbox" v-model="draft.enabled">Enabled</label>
+  </div>
+  <div class="rule-section">
+  <h3>2. {{group==='link'?'Where should we look?':group==='extract'?'How do we find the value?':'How should we classify it?'}}</h3>
+  <template v-if="group==='link'">
+   <label>Search within<select v-model="draft.target"><option value="">All sources</option><option v-for="s in info.sources" :value="s.id">{{s.name}}</option></select></label>
+   <label>Where is the other file?<select v-model="draft.location" @change="changePlace"><option v-for="(label,key) in placeLabel" :value="key">{{label}}</option></select></label>
+   <label v-if="draft.location==='sibling'">Name of the other folder (optional)<input v-model.trim="draft.folderName" placeholder="e.g. Orders"></label>
+   <div v-if="draft.location!=='any'" class="folder-example">
+    <small>Example · Current file</small><strong>Project A / Invoices / invoice.pdf</strong>
+    <small>Look for the related file here</small><strong>Project A / {{draft.location==='same'?'Invoices':draft.folderName||'Orders'}} / order.pdf</strong>
+    <small>Only files directly inside the matching folder are considered.</small>
+   </div>
+   <label>Related document type<input required v-model.trim="draft.targetType" list="doc-types"></label>
+   <label>Value to retrieve<select v-model="draft.take"><option v-for="n in available" :value="n">{{fieldLabel(n)}}</option></select></label>
+   <div class="flow-check" v-for="(x,i) in extra">
+    <label>Retrieve<select v-model="x.take"><option v-for="n in available" :value="n">{{fieldLabel(n)}}</option></select></label>
+    <label>Save as<input v-model.trim="x.name" required placeholder="PO.Date"></label>
+    <label>Type<select v-model="x.dtype"><option v-for="t in ['Text','Number','Date','Boolean']">{{t}}</option></select></label>
+    <button type="button" @click="extra.splice(i,1)">Remove</button>
+   </div>
+   <button type="button" v-if="!draft.version" @click="extra.push({name:'',take:available[0],dtype:'Text'})">+ Retrieve another field</button>
+   <small>Each returned variable is saved and reviewed separately. Multiple matches hold renaming for review.</small>
+  </template>
+  <template v-else>
+   <label>Method<select v-model="draft.method" @change="changeMethod"><option v-for="m in methods" :value="m">{{methodLabel[m]}}</option></select></label>
+   <label v-if="usesInput">Look in<select v-model="draft.readFrom">
+    <option v-for="n in valueSources" :value="n">{{fieldLabel(n)}}</option>
+   </select></label>
+  </template>
+  <template v-if="group==='link'||draft.method==='Conditions'">
+   <label v-if="draft.checks.length>1">Match<select v-model="draft.join"><option value="AND">All conditions (AND)</option><option value="OR">Any condition (OR)</option></select></label>
+   <div v-for="(c,i) in draft.checks" class="flow-check">
+    <label>{{group==='link'?'This file':'Look at'}}<select v-model="c.field" @change="resetInput(c)"><option v-for="n in available" :value="n">{{fieldLabel(n)}}</option></select></label>
+    <label v-if="group==='link'">Matches on the other file<select v-model="c.value" @change="resetInput(c)"><option v-for="n in available" :value="n">{{fieldLabel(n)}}</option></select></label>
+    <template v-else><label>Check<select v-model="c.op"><option v-for="op in operators" :value="op">{{operatorLabel[op]}}</option></select></label>
+    <label v-if="c.op!=='exists'">Value<input v-model="c.value" :list="c.field==='Document Type'?'doc-types':null" :placeholder="neighbors[c.field]?'e.g. PO-':'Enter a value'"></label></template>
+    <button type="button" v-if="draft.checks.length>1||(group==='link'&&draft.location!=='any')" @click="draft.checks.splice(i,1)">Remove</button>
+   </div>
+   <button type="button" @click="addCheck">{{group==='link'?'+ Match a shared field':'+ Add condition'}}</button>
+   <div class="split" v-if="group!=='link'"><label>When matched, assign<input v-model="draft.result"></label><label>Otherwise<input v-model="draft.fallback" placeholder="No match"></label></div>
+  </template>
+  <template v-else-if="draft.method==='Excel'">
+   <label>Upload Excel (.xlsx)<input type="file" accept=".xlsx" @change="upload"></label>
+   <label v-if="sheets">Worksheet<select @change="choose($event.target.value)"><option v-for="(_,k) in sheets">{{k}}</option></select></label>
+   <small>{{draft.rows.length}} rules · VALUE | RULE · First match wins. Use regex: with $1 for capture group 1.</small>
+  </template>
+  <label v-else-if="draft.method==='Year'">Date field<select required v-model="draft.checks[0].field"><option v-for="n in dateFields" :value="n">{{n}}</option></select><small v-if="!dateFields.length">Create a date field in Data Extraction first.</small></label>
+  <a v-else-if="draft.method==='Document type'" href="/files#classification">Configure document type detection →</a>
+  <template v-else-if="draft.method!=='Copy'"><label>{{draft.method==='Regex'?'Regular expression · capture group 1 or full match':'Starting label'}}<input v-model="draft.pattern"></label>
+   <label v-if="draft.method==='Between'">Ending delimiter<input v-model="draft.end"></label></template>
+  <small v-if="['@folder','@parent'].includes(draft.readFrom)||[...draft.when,...draft.checks].some(c=>['@folder','@parent'].includes(c.field))">For Project A / Invoices / bill.pdf, the folder is “Invoices” and the parent folder is “Project A”.</small>
+  <small v-if="[...draft.when,...draft.checks].some(c=>neighbors[c.field])">These checks compare other file names, including the extension. A sibling folder shares the same parent. For example, Project A / Orders and Project A / Invoices. Only indexed, readable files count.</small>
+  </div>
+  <div class="rule-section">
+   <h3>3. Check your rule</h3>
+   <div class="folder-example"><strong>{{draft.name||'New field'}}</strong><span>{{sourceName(draft.source)}} · {{applies(draft)}}</span><span>{{summarize(draft)}}</span></div>
+   <label v-if="textOnly">Optional sample text<textarea v-model="sample" placeholder="Leave blank to use indexed files"></textarea></label>
+   <small v-else>Tests use indexed files and their saved values. To choose examples, select files in File coverage before editing.</small>
+   <button type="button" :disabled="busy" @click="test">Test {{textOnly&&sample?'sample text':selected.length?'selected files':'up to 25 files'}}</button>
+   <div v-if="tests" class="test-summary">
+    <strong>{{tests.filter(t=>t.state==='Matched').length}} matched · {{tests.filter(t=>t.state==='Not applicable').length}} not applicable · {{tests.filter(t=>!['Matched','Not applicable'].includes(t.state)).length}} other</strong>
+    <div class="table"><table><thead><tr><th>File</th><th>Result and reason</th></tr></thead><tbody><tr v-for="t in tests"><td>{{t.filename}}</td><td><strong>{{t.value||t.state}}</strong><small>{{t.evidence}}</small></td></tr></tbody></table><p v-if="!tests.length">No readable files found for this selection.</p></div>
+   </div>
+  </div>
+  <label>Apply this rule to<select v-model="applyTo"><option value="all">Existing and future documents</option><option value="future">Future documents only</option><option v-if="selected.length" value="selected">{{selected.length}} selected files and future documents</option></select></label>
+  <small>Uses saved text. Field values become searchable in public Search.</small>
+  <button class="solid" :disabled="busy">{{draft.enabled?'Save & queue':'Save disabled'}}</button>
+ </form>
+ <p v-if="error" class="error" role="alert">{{error}}</p>
+</dialog>

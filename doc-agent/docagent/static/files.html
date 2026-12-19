@@ -22,7 +22,7 @@
  <td><div class="row"><button class="solid" :disabled="busy" @click="review(b)">Review batch</button><button @click="discard(b)" :disabled="busy">Discard</button></div></td></tr>
  <tr v-for="b in history" :key="b.id"><td><strong>{{b.name||b.id.slice(0,8).toUpperCase()}}</strong><small>{{new Date(b.created).toLocaleString()}}</small></td><td>{{b.files.length}}</td>
  <td><span class="badge" :class="{good:!b.failed}">{{b.failed?'Completed with errors':'Completed'}}</span></td>
- <td>{{b.succeeded}} succeeded · {{b.failed}} failed · {{b.skipped}} skipped</td><td><button @click="showResults(b)">View results</button></td></tr>
+ <td>{{b.succeeded}} succeeded · {{b.failed}} failed · {{b.skipped}} skipped</td><td><button @click="showResults(b)">View results</button> <a v-if="b.book" class="btn" :href="'/api/files/classification/template?book='+b.book">Saved rules</a></td></tr>
  </tbody></table></div>
  <small>Preview destinations and approve the copies you want to create. Original files stay in place.</small>
  <section v-if="selected" class="panel" id="batch-results"><div class="bar"><h3>{{selected.name||'Batch'}} · {{selected.id.slice(0,8).toUpperCase()}}</h3><button @click="selected=null">Close</button></div>
@@ -39,6 +39,15 @@
 
 <section v-if="tab==='new'">
  <div class="bar"><h2>New batch</h2><button @click="tab='batches'">Cancel</button></div>
+ <details class="panel">
+  <summary>Excel classification rules (optional)</summary>
+  <p>Use one sheet per field with VALUE and RULE columns. Replace the sample rows. The first matching row per sheet wins.</p>
+  <div class="row"><a class="btn" href="/api/files/classification/template">Download Excel template</a>
+   <label class="grow">Rules for this batch<input type="file" accept=".xlsx" @change="ruleBook=$event.target.files[0]||null"></label>
+  </div>
+  <p>RULE matches document text without regard to case. For a regular expression, start with <code>regex:</code> and use <code>$1</code> as VALUE to extract the first group. Use YYYY-MM-DD for creation dates.</p>
+  <small>Rules and results are saved with this batch. Other batches keep their own settings.</small>
+ </details>
  <div class="split">
   <label>Batch name<input v-model.trim="name" maxlength="100" placeholder="Optional name"></label>
   <label>Find scanned files<input v-model="term" type="search" placeholder="Filename, source path or tag"></label>
@@ -55,6 +64,15 @@
  <button class="solid" :disabled="busy||!chosen.length" @click="create">Create and review ({{chosen.length}})</button></div>
 </section>
 <section v-if="tab==='preview'">
+ <details v-if="classified.length" class="panel">
+  <summary>Excel classification results · {{classified.length}} files</summary>
+  <a class="btn" :href="'/api/files/classification/template?book='+active.id">Download saved rules</a>
+  <div class="table"><table><thead><tr><th>File</th><th>Document type</th><th>Matched fields</th></tr></thead>
+   <tbody><tr v-for="f in classified" :key="f.id"><td>{{f.file}}</td><td>{{f.type}}</td><td>
+    <small v-for="(value,key) in f.batchFields">{{key}} · {{value}}</small>
+    <small v-if="!Object.keys(f.batchFields).length">No Excel matches</small>
+   </td></tr></tbody></table></div>
+ </details>
  <div class="bar"><div><h2>{{active?.name}}</h2><small>Using saved rules and lookup maps. Unapproved files stay in this draft.</small></div><button @click="tab='batches'">Back to batches</button></div>
 </section>
 <div :class="{'rename-settings':advanced}">
@@ -62,6 +80,63 @@
   <button v-for="(label,key) in tools" :key="key" :aria-current="tab===key?'page':null" @click="tab=key">{{label}}</button>
  </div>
  <div :class="{'settings-content':advanced}">
+  <section v-if="tab==='versions'">
+   <h2>Rule history</h2>
+   <p>Download a copy of previously saved rules. The newest version of each group is listed first. Downloads can contain private lookup values.</p>
+   <p v-if="!revisions.length">No saved rules yet.</p>
+   <div v-else class="table"><table><thead><tr><th>Version</th><th>Group</th><th>Recorded</th><th></th></tr></thead>
+   <tbody><tr v-for="r in revisions" :key="r.id"><td>{{r.id<0?'Field '+(-r.id):r.id}}</td><td>{{r.kind}}</td><td>{{new Date(r.created).toLocaleString()}}</td>
+   <td><a class="btn" :href="'/api/files/versions/'+r.id">Download JSON</a></td></tr></tbody></table></div>
+  </section>
+<section v-if="tab==='classification' && classification" class="classify">
+ <div class="bar"><h2>Classification Rules</h2><button :disabled="busy" @click="addType">+ Add type</button></div>
+ <p>Rules run from top to bottom. The first enabled match sets the document type. Matching ignores case.</p>
+ <fieldset :disabled="busy" class="classify-form">
+  <article class="panel" v-for="(rule,i) in classification.rules" :key="i">
+   <div class="bar">
+    <label class="row"><input type="checkbox" v-model="rule.enabled">Rule {{i+1}} · {{rule.enabled?'Enabled':'Disabled'}}</label>
+    <div class="row">
+     <button :disabled="!i" @click="moveType(i,-1)" aria-label="Move type up">↑</button>
+     <button :disabled="i===classification.rules.length-1" @click="moveType(i,1)" aria-label="Move type down">↓</button>
+     <button @click="removeType(i)">Remove</button>
+    </div>
+   </div>
+   <div class="row">
+    <label class="grow">Document type<input v-model="rule.name" maxlength="80" placeholder="Delivery receipt" list="known-types"></label>
+    <label>Code<input v-model="rule.code" maxlength="24" size="8" placeholder="DR"></label>
+    <label>Match<select v-model="rule.join"><option value="AND">All conditions (AND)</option><option value="OR">Any condition (OR)</option></select></label>
+   </div>
+   <div v-for="(c,n) in rule.conditions" class="row" :key="n">
+    <select v-model="c.source" aria-label="Match field"><option value="text">Document text</option><option value="filename">Filename</option></select>
+    <select v-model="c.op" aria-label="Comparison"><option value="contains">Contains</option><option value="excludes">Does not contain</option><option value="regex">Matches regex</option></select>
+    <input class="grow" v-model="c.value" maxlength="300" aria-label="Pattern" placeholder="Keyword, phrase or pattern">
+    <button :disabled="rule.conditions.length===1" @click="rule.conditions.splice(n,1)" aria-label="Remove condition">×</button>
+   </div>
+   <button @click="rule.conditions.push(condition())" :disabled="rule.conditions.length>=20">+ Add condition</button>
+  </article>
+  <datalist id="known-types"><option v-for="(code,name) in builtins" :value="name">{{code}}</option></datalist>
+  <div class="panel">
+   <label class="row"><input type="checkbox" v-model="classification.fallback">Use built-in detection when no custom rule matches</label>
+   <p class="row"><span class="badge" v-for="(code,name) in builtins">{{name}} · {{code}}</span></p>
+   <small>Use a built-in name to customize its code. With built-in detection off, unmatched documents use Other.</small>
+  </div>
+  <details class="panel" open>
+   <summary>Test classification</summary>
+   <div class="stack">
+    <label>Load sample file<input type="file" @change="readSample"></label>
+    <label>Filename<input v-model="sample.filename" placeholder="DR-2026-001.pdf"></label>
+    <label>Document text<textarea rows="4" v-model="sample.text" placeholder="Paste text or load a file above"></textarea></label>
+    <div class="row"><button @click="previewType">Test classification</button>
+     <strong v-if="sample.result" role="status">{{sample.result.name}} · {{sample.result.code}} · {{sample.result.reason}}</strong>
+    </div>
+    <small>Tests use unsaved rules. Sample files are never indexed or renamed.</small>
+   </div>
+  </details>
+  <div class="row"><button class="solid" @click="saveTypes">Save classification rules</button>
+   <small>Use <code v-pre>{type}</code> and <code v-pre>{typeCode}</code> in filename and folder rules.</small>
+  </div>
+ </fieldset>
+</section>
 <form v-if="tab==='advanced'" class="stack batch-limit" @submit.prevent="saveSize">
  <h2>Batch Size</h2>
  <label>Maximum files per batch<input type="number" required min="1" max="1000" step="1" v-model.number="limit"></label>

@@ -37,7 +37,15 @@ def origins():
 
 @router.get('/api/documents/{identity}',dependencies=[Depends(authorized)])
 def detail(identity: str):
-    try:return library.detail(identity)
+    from .classification import load
+    try:
+        result = library.detail(identity)
+        with library.store.db() as db:
+            model = load(db)
+            row = db.execute('SELECT text FROM document_search WHERE document_id=?', (identity,)).fetchone()
+        result['type'] = model.kind(row[0] if row else '', result['filename'])
+        result['typeCode'] = model.codes[result['type']]
+        return result
     except KeyError:raise HTTPException(404,'Document not found')
 
 @router.get('/api/documents/{identity}/original',dependencies=[Depends(authorized)])

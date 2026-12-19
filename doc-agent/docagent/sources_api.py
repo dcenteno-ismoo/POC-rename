@@ -53,17 +53,26 @@ class SetupInput(BaseModel):
 
 
 @router.get('/api/source-setup', dependencies=[Depends(workspace_access)])
-def setup_status():
-    return {'required': source_setup.needs_setup(store), 'browse': os.name == 'nt'}
+def setup_status(request: Request):
+    local = bool(request.client and request.client.host in ('127.0.0.1', '::1'))
+    return {'required': source_setup.needs_setup(store), 'browse': local and os.name == 'nt'}
 
 
 @router.post('/api/source-setup/browse', dependencies=[Depends(workspace_access)])
 def browse_source(request: Request):
     if not request.client or request.client.host not in ('127.0.0.1', '::1'):
         raise HTTPException(403, 'Open Project RICH on this PC to browse folders.')
-    if not source_setup.needs_setup(store):
-        raise HTTPException(409, 'Setup already completed.')
-    return {'path': call(source_setup.pick_folder)}
+    # Selection never authorizes a new root. Sources.save validates the path.
+    path = call(source_setup.pick_folder)
+    if not path:
+        return {'path': ''}
+    folder = Path(path)
+    network = path.startswith('\\\\')
+    if os.name == 'nt' and not network:
+        import ctypes
+        network = ctypes.windll.kernel32.GetDriveTypeW(folder.anchor) == 4  # DRIVE_REMOTE
+    return {'path': path, 'name': (folder.name or path)[:120],
+            'source_type': 'network' if network else 'local'}
 
 
 @router.post('/api/source-setup', dependencies=[Depends(workspace_access)])
@@ -79,6 +88,7 @@ class SourceInput(BaseModel):
     source_type: str
     path: str=Field(min_length=1,max_length=4096)
     enabled: StrictBool=True
+    recursive: StrictBool=True
     description: str=Field(default='',max_length=2000)
 
 
@@ -88,13 +98,14 @@ class EnabledInput(BaseModel):
 
 class ScanInput(BaseModel):
     full: StrictBool=False
+    selected: list[str] | None=None
 
 
 @router.post('/api/sources/scan-all',dependencies=[Depends(workspace_access)])
 def scan_all(body: ScanInput):
     engine=scanner();jobs=[];errors=[]
     for source in engine.sources.list():
-        if not source['enabled']:continue
+        if not source['enabled'] or (body.selected is not None and source['id'] not in body.selected):continue
         try:jobs.append(engine.queue(source['id'],body.full))
         except ValueError as exc:errors.append({'source_id':source['id'],'error':str(exc)})
     return {'jobs':jobs,'errors':errors}
@@ -110,6 +121,14 @@ def scan_list():return call(lambda:scanner().list())
 
 @router.get('/api/source-scans/{identity}',dependencies=[Depends(workspace_access)])
 def scan_detail(identity: str):return call(lambda:scanner().get(identity))
+
+
+@router.post('/api/source-scans/{identity}/pause',dependencies=[Depends(workspace_access)])
+def scan_pause(identity: str):return call(lambda:scanner().pause(identity))
+
+
+@router.post('/api/source-scans/{identity}/resume',dependencies=[Depends(workspace_access)])
+def scan_resume(identity: str):return call(lambda:scanner().resume(identity))
 
 
 @router.post('/api/source-scans/{identity}/cancel',dependencies=[Depends(workspace_access)])

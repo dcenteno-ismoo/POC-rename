@@ -19,24 +19,43 @@ from .pipeline import process_file
 from .ui import render_page
 
 app = FastAPI(title="doc-agent", version=__version__)
-from .training import router as training_router
+from .upgrades import protect
+
+# Router imports initialize several schemas. Finish all migrations before
+# allowing the scanner, HTTP requests or document workers to write anything.
+with protect(config.ROOT) as upgrading:
+    from .training import router as training_router, connection as training_connection
+    from .library_api import router as library_router, start_worker, stop as library_stop, store
+    from .sources_api import router as sources_router
+    from .documents_api import router as documents_router
+    from .rules_api import router as rules_router
+    from .files_api import router as files_router, capture_rules
+    from . import flow, flow_api
+    if upgrading:
+        from .sources import Sources
+        from .scanning import Scans
+        Scans(Sources(store, None))  # Schema only, no folder probes or scan jobs.
+        with training_connection():
+            pass
+        with store.db() as db:
+            capture_rules(db)
+            flow.initialize(db)
+
+app.include_router(flow_api.router)
+
 app.include_router(training_router)
-from .library_api import router as library_router, start_worker, stop as library_stop
 app.include_router(library_router)
-from .sources_api import router as sources_router
 app.include_router(sources_router)
-from .documents_api import router as documents_router
 app.include_router(documents_router)
-from .rules_api import router as rules_router
 app.include_router(rules_router)
 from .access import gate
-from .files_api import router as files_router
 app.middleware('http')(gate)
 app.include_router(files_router)
 
 @app.on_event('startup')
 def library_startup():
     start_worker()
+    flow.start(store,library_stop)
     from .sources_api import start_scanner
     start_scanner()
 

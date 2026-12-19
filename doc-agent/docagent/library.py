@@ -37,8 +37,9 @@ class Store:
               sources TEXT, machine TEXT, reviewed TEXT, review_status TEXT DEFAULT 'Pending',
               model TEXT, schema_version TEXT DEFAULT '1', prompt_version TEXT, search_text TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS history (document_id TEXT, attempt INTEGER, at REAL, event TEXT, actor TEXT, payload TEXT);
-            PRAGMA user_version=1;
             ''')
+            if db.execute('PRAGMA user_version').fetchone()[0] == 0:
+                db.execute('PRAGMA user_version=1')
 
     @contextmanager
     def db(self):

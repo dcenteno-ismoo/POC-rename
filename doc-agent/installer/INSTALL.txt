@@ -20,12 +20,82 @@ the PC needs the bundled Microsoft Visual C++ runtime. The desktop app
 uses 127.0.0.1 on port 8000 or another available port if 8000 is busy.
 For startup errors, see desktop.log in the data folder.
 
+Processing documents in 0.5.0
+
+Project RICH reuses saved text. Upgrading retains existing field results.
+No source scan or model training starts.
+Files > Sources lets you scan a folder, a selection or all enabled sources.
+Check the triggers before starting. Processing controls apply across the
+workspace. Manual OCR leaves the scan paused after indexing. Use Run queued
+or continue that scan. OCR concurrency applies to the next scan or resume.
+
+Add fields in Data Extraction and Classification. Use File coverage to
+select samples before testing. Results are visible in public Search. Only
+publish fields appropriate for users of this PC. Under Related files,
+choose the source, document type and matching keys. Returned fields are
+saved separately. Open the related queue to verify ambiguous matches.
+Average scan speed in Processing and Files > Scan activity uses decimal GB
+of saved source snapshots per active minute, including OCR time. Skipped
+files, queue time and pauses are excluded. Earlier scans show estimates
+based on elapsed time. This measures application throughput, not disk speed.
+Use the Saved fields in Rename rules and review before approving a batch.
+Export verified labels from AI Beta if needed. Keep the export private.
+
+Choosing which files to use
+
+In Data Extraction > Variables, try Document date for all files or
+Quotation total for quotations only. Edit the starting label to match your
+documents. Use Test up to 25 files before saving. Not applicable means the
+file is outside the rule and does not count as a missing value.
+
+In Data Extraction or Classification, under Apply to choose Files that
+meet my conditions. Add a condition for each detail to check. Select All
+for requirements that must hold together or Any for alternatives.
+
+For Project A / Invoices / bill.pdf the folder is Invoices and the parent
+is Project A. You can check names of other files in Invoices or in other
+folders directly below Project A. Only indexed, readable files count.
+To retrieve a value from an order, open Data Extraction > Related files.
+Choose another folder under the same parent and enter Orders. Use a shared
+order number to narrow the matches. Multiple matches need review.
+
 Project Sources and Documents
+
+Under Rename > New batch, expand Excel classification rules. Download the
+template, replace sample rows and attach your .xlsx workbook. Each sheet
+uses VALUE and RULE. Rules match saved text in row order, ignoring case.
+Use regex: before a regular expression and $1 to return its first group.
+Use YYYY-MM-DD dates. Extra sheets store additional fields. The workbook
+rules and matching values are saved separately for each Excel batch.
+In Search select the Excel batch before filtering by its document type.
+Use {clientCode}, {creationDate} and {type} in rename patterns.
+For example, add a Material sheet for {batch.Material}. Reopen the Rules
+Builder after creating the batch to see additional fields. Use Saved rules
+in rename history to reuse a completed batch's workbook.
+
+Rename > Advanced settings > Classification Rules lets you assign document
+types by keyword, filename or regular expression. Add a type, enter its
+code, test a sample and save. The first matching enabled rule wins.
+Reopen Search or Rename to refresh existing results. No rescan is needed.
+Rules use the indexed filename for documents with multiple source paths.
+Use {type} or {typeCode} in the Rules Builder. Existing saved rename
+patterns may need a new rule for a new type. Existing outputs stay intact.
 
 Search is public on this PC. Use the shared workspace password to unlock
 Files, Rename and AI Beta. Lock the workspace when finished. Sessions last up to eight hours or until restart.
 
-In Files, scan a registered folder. In Rename, select New batch,
+In Files, scan a registered folder from Sources. In Scan activity, select
+a scan and click a count to filter the results. Click again to clear it.
+File status shows the latest read and rename states across all sources.
+Switch between File count and File size in either view. Sizes use decimal
+units (1 MB = 1,000,000 bytes) and count each source path once, including
+skipped files when their size is known. Directory errors remain a count.
+These are source sizes, not network traffic or storage used by copies.
+Choose Pause scan in Scan activity to stop after the current file. Select
+the same scan and choose Continue scan to resume, even after a restart.
+Other queued folders can keep scanning. Completed paths are skipped on
+resume. Start a new scan afterward to pick up edits to those files.
+In Rename, select New batch,
 choose scanned files, then select Create and review. Reopen saved drafts
 from Batches. In Rename > Advanced settings, manage batch size (default 50),
 lookup maps, tag rules and the rules builder. Dates come from document text by default. Use Check date to review
@@ -36,11 +106,21 @@ Rescan to retry read failures.
 
 First-time folder setup
 
+For a mapped drive such as Z:\Docs, launch Project RICH under the Windows
+account that can open that folder. If the mapping is unavailable, run
+net use Z: to find the remote path. You can use the complete network path
+such as \\Server\Share\Docs when choosing allowed folders.
+After upgrading from 0.3.0, retry the scan on your existing source first.
+
 On the opening Search page select Set up folders, unlock the workspace, and
 browse for one or more folders or paste their absolute paths. Save folders
 makes them available immediately. Leave registration checked to list them
 in Files, or uncheck it to register only selected subfolders later.
 Choose Later to keep searching and return to Files when ready.
+In Files, Add folder opens the Windows folder picker. Use Browse to
+change the selection or cancel the picker to paste a path manually.
+Review the suggested name and type, then select Save folder. The folder
+must be within the allowed locations selected during setup.
 These permissions are saved in the local workspace database. To change
 allowed roots after setup, a nonempty DOCAGENT_SOURCE_ROOTS list in the
 data folder's settings.json takes priority after restart. For example:
@@ -67,5 +147,20 @@ Upgrades and transfers
 Stop Project RICH before upgrading, uninstalling, or copying app data. To
 preserve your settings, edited rules, and document history during an upgrade,
 select your existing data folder. Uninstalling keeps the data folder.
+On first launch after a version change, Project RICH backs up existing
+library and training databases plus local settings.json, reference-rules.json,
+lookup.xlsx and record.jsonl when present. Allow free space for these files.
+Use Start > Project RICH > Data Folder, then open work\upgrade-backups.
+Keep these private. The backups contain extracted document text. They do
+not include document files, renamed copies or external source folders.
+Keep a separate full backup of the data folder and your source documents.
+
+If backup fails, fix the reported error before retrying. If migration fails,
+Project RICH attempts to restore the previous databases and stops. After a
+power loss, relaunch this version to finish recovery before using any older
+installer. If recovery reports an error, keep the entire folder and log.
+Database recovery does not reinstall a previous program version.
+Rule revisions are available under Rename > Advanced settings > Rule history.
+The first recorded version is the configuration found at upgrade time.
 For a fresh PC, copy lookup.xlsx if you need the same client codes. Set up
 the source paths for the new PC using Set up folders.

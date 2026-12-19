@@ -1,4 +1,6 @@
-const blank={q:'',source:'',kind:'',tag:'',lifecycle:''}
+const fieldNames=ref([])
+const blank={field:'',value:'',comparison:'',q:'',source:'',kind:'',tag:'',lifecycle:'',book:'',client:'',created:''}
+const books=ref([]),bookTypes=ref([])
 const filters=reactive({...blank}),items=ref([]),states=ref([]),sources=ref([]),tags=ref([]),types=ref([])
 const searched=ref(false),total=ref(0),offset=ref(0)
 const setup=ref(false)
@@ -22,8 +24,10 @@ async function search(start){
 onMounted(async()=>{
  try{
   const options=await api('/api/search')
+  fieldNames.value=options.fields||[]
   setup.value=options.setup_required&&!sessionStorage.getItem('rich-skip-setup')
+  books.value=options.books||[];bookTypes.value=options.bookTypes||[]
   states.value=options.states;sources.value=options.sources;tags.value=options.tags;types.value=options.types
  }catch(e){error.value=e.message}
 })
-return {...common,setup,later,filters,items,states,sources,tags,types,searched,total,offset,search,clear}
+return {...common,fieldNames,setup,later,filters,items,states,sources,tags,types,books,bookTypes,searched,total,offset,search,clear}

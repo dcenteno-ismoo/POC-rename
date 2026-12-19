@@ -1,5 +1,24 @@
 # doc-agent — POC renamer (Rescon flow)
 
+## Desktop workflow (0.5.0)
+
+1. Register sources under **Files**. Start a scan for one folder, a selection or all enabled folders. Incremental scans skip unchanged documents. Use **Processing** to choose automatic or manual triggers and control worker counts. The scan lease serializes discovery across sources. OCR workers read managed snapshots, with shared OCR model access serialized. Manual OCR holds completed discovery until released.
+2. Open **Data Extraction** and define typed fields with labels, delimiters, regex or Excel worksheets. Try a PO Number regex such as `PO\s*[:#-]?\s*(\d+)`. The first capture is returned. Each field can be limited to a source. Use **File coverage** to select previously read samples. New definitions can also target future reads only.
+3. Open **Classification** for AND/OR comparisons, year extraction and Excel rules. The built-in Document Type uses the existing type editor. Under **Data Extraction → Related files**, match keys across sources and select the variables to retrieve. Each returned variable is saved independently. Classifications using these variables run after matching. Inspect **Queue** for waiting, failed or ambiguous results. Verification protects a value until reset or until its underlying file changes.
+4. Search by stored field, review evidence in file details and use saved values such as `{field.PO Number}` in the **Rename** builder. Batch Excel fields retain the separate `{batch.Name}` syntax. Approval creates copies. AI Beta exports verified field labels for offline use. It does not train a model automatically.
+
+The desktop workspace runs on localhost. Search exposes saved field values to anyone with access to the local app. The other modules use the workspace unlock. Processing uses the scanned inventory, including already read files. The Windows upgrade procedure and backup limits are in [INSTALL.txt](installer/INSTALL.txt).
+
+### General fields and fields by classification
+
+In **Data Extraction → Variables**, choose **Try document date** for every file or **Try quotation total** to read a number after `Total:` only on quotations. Both examples open for editing. **Test up to 25 files** uses saved documents. Review the values and reasons before saving. Files outside the rule are marked **Not applicable** and excluded from missing field counts.
+
+To narrow a quotation rule to a project, change **Apply to** to **Files that meet my conditions**. Keep Document Type set to Quotation, add a parent folder condition and choose **All conditions (AND)**. Use **Any condition (OR)** for alternatives. The same choices work in Classification. You can use folder and file names, the document text, saved fields and the names of other readable files.
+
+For `Project A/Invoices/bill.pdf`, the folder is Invoices and the parent is Project A. In **Related files**, look for a Purchase order in another folder under the same parent. Enter Orders to limit the search to `Project A/Orders`. Select the field to retrieve and optionally require a shared PO number. This checks directly contained, indexed and read files. Multiple matches go to review. The returned value can feed another extraction or classification.
+
+## Original upload workflow
+
 Upload one or many documents. Each file is renamed to
 
 ```
@@ -75,6 +94,29 @@ custom location. The build downloads the runtime and Windows wheels and writes
 `dist\Project-RICH-Setup-x64.exe`. Keep `installer\requirements-windows-x64.txt`
 in sync when updating app dependencies.
 
+## Configuring document types
+
+In **Rename → Advanced settings → Classification Rules**, click **Add type**.
+For example, name the type **Delivery receipt**, give it code **DR** and
+choose **All conditions (AND)**. Set one condition to **Document text →
+Contains → Received by** and a second to **Filename → Matches regex →
+`^DR-\d+`**. Matching ignores case. Choose **Any condition (OR)** if
+either signal is enough. Move specific types above more general ones.
+
+Test using sample text and a filename, or load a file. The preview uses
+the current draft. Save to apply the first enabled match to existing and
+new indexed documents. Built-in detection handles unmatched documents by
+default. Turning it off sends them to **Other**. The code for a built-in
+type can be customized by defining a rule using its existing name.
+
+Search, Document details and batch previews use the current rules. Copies
+with identical content share the indexed filename for classification.
+The original extracted fields, AI context, source files and previously
+renamed outputs are unchanged. Refresh open pages after saving. In Rules
+Builder, create a matching rename rule or use **Any document**. Use
+`{typeCode}_{original}` for the filename and `{type}` for the folder.
+Update any saved rule that references a type you rename or remove.
+
 ## Search and scanned files
 
 The browser opens at `/search`. Anyone using the local app can see filenames,
@@ -86,7 +128,7 @@ expires all sessions.
    the workspace, browse or paste local or network folder paths, and save.
    Registration is optional. Click Scan to start reading a registered source.
    Saved roots are per workspace. A nonempty administrator setting overrides them.
-   Each scan inventories nested files before reading the saved copies sequentially.
+   Each scan indexes a file, reads its saved copy, then continues to the next file.
 2. Open Files → File status to filter the last recorded state of each source path. Refresh during
    a scan to see changes. Duplicate content shares a checksum and extracted text.
 3. Under Rename → Advanced settings → Tag rules, download the sample workbook. Use `keyword` for whole words

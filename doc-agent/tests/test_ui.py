@@ -47,7 +47,7 @@ class SharedUITests(unittest.TestCase):
         for page in ('library','training'):
             self.assertEqual(render_page(page),render_page('documents'))
         html=render_page('documents');parser=PageParser();parser.feed(html)
-        self.assertEqual([a['href'] for a in parser.links],['/sources','/search','/files','/assistant'])
+        self.assertEqual([a['href'] for a in parser.links],['/processing','/sources','/extraction','/classification','/search','/files','/assistant'])
         self.assertNotIn('Upload &amp; Review',html)
         self.assertNotIn('AI Training',html)
 

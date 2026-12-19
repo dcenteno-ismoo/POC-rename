@@ -1,5 +1,6 @@
 """Durable, bounded read-only source scans. Extraction uses managed snapshots only."""
 from . import inventory
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -13,7 +14,49 @@ from pathlib import Path
 
 class Cancelled(Exception):pass
 class Interrupted(Exception):pass
+class PauseRequested(Interrupted):pass
 class LeaseLost(Interrupted):pass
+
+
+def scan_rate(db, job, files=None):
+    """Decimal GB per active minute, counting each managed snapshot once."""
+    timing = db.execute("""SELECT t.seconds,t.tick,t.estimated,l.expires
+        FROM source_scan_runtime t LEFT JOIN source_scan_lease l ON l.owner=t.owner
+        WHERE t.scan_id=?""", (job['id'],)).fetchone()
+    if timing:
+        seconds = timing['seconds']
+        estimated = bool(timing['estimated'])
+        if timing['tick'] is not None and timing['expires'] and timing['expires'] > time.time():
+            seconds += max(0, time.monotonic() - timing['tick'])
+    else:
+        # Earlier versions didn't record pauses. Use only a completed wall-clock interval.
+        estimated = job['started'] is not None
+        seconds = max(0, job['finished'] - job['started']) if estimated and job['finished'] is not None else 0
+    if files is None:
+        size, missing = db.execute("""SELECT coalesce(sum(f.size),0),count(*)-count(f.size)
+            FROM source_scan_files f WHERE f.scan_id=? AND f.document_id IS NOT NULL
+            AND f.status!='Skipped' AND f.change_kind!='directory'""", (job['id'],)).fetchone()
+    else:
+        size = missing = 0
+        for f in files:
+            if f['document_id'] is None or f['status']=='Skipped' or f['change_kind']=='directory':
+                continue
+            if f['size'] is None:
+                missing += 1
+            else:
+                size += f['size']
+    rate = size * 60 / (1_000_000_000 * seconds) if seconds and not missing else None
+    return dict(average_gb_min=rate, elapsed_seconds=seconds, scanned_bytes=size,
+                speed_estimated=estimated, missing_sizes=missing)
+
+
+def checkpoint_clock(db, owner, stop=False):
+    # The scan lease has one holder. Save elapsed time with every heartbeat
+    # so restarting after a crash never counts the time the app was closed.
+    tick = time.monotonic()
+    db.execute("""UPDATE source_scan_runtime SET seconds=seconds+max(0,?-tick),tick=?,owner=?
+        WHERE owner=? AND tick IS NOT NULL""",
+        (tick, None if stop else tick, None if stop else owner, owner))
 
 
 class Scans:
@@ -23,11 +66,13 @@ class Scans:
         with self.store.db() as db:
             inventory.initialize(db)
             db.executescript('''
+            CREATE TABLE IF NOT EXISTS flow_ocr(scan TEXT PRIMARY KEY,released INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS source_scan_jobs (
               id TEXT PRIMARY KEY,source_id TEXT NOT NULL,root TEXT NOT NULL,full INTEGER NOT NULL,
               status TEXT NOT NULL DEFAULT 'Queued',created REAL NOT NULL,started REAL,finished REAL,
               cancel INTEGER NOT NULL DEFAULT 0,error TEXT,discovery_complete INTEGER NOT NULL DEFAULT 0);
-            CREATE UNIQUE INDEX IF NOT EXISTS source_scan_active ON source_scan_jobs(source_id) WHERE status IN ('Queued','Running');
+            CREATE UNIQUE INDEX IF NOT EXISTS source_scan_unfinished ON source_scan_jobs(source_id)
+              WHERE status IN ('Queued','Running','Pausing','Paused');
             CREATE TABLE IF NOT EXISTS source_scan_files (
               scan_id TEXT NOT NULL,path TEXT NOT NULL,change_kind TEXT NOT NULL,status TEXT NOT NULL,
               document_id TEXT,error TEXT,confidence REAL,needs_review INTEGER NOT NULL DEFAULT 0,
@@ -36,6 +81,9 @@ class Scans:
               source_id TEXT NOT NULL,root TEXT NOT NULL,path TEXT NOT NULL,size INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,
               fingerprint TEXT NOT NULL,document_id TEXT NOT NULL,last_scan_id TEXT NOT NULL,
               PRIMARY KEY(source_id,root,path));
+            CREATE TABLE IF NOT EXISTS source_scan_runtime (
+              scan_id TEXT PRIMARY KEY,seconds REAL NOT NULL,tick REAL,owner TEXT,estimated INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS runtime_owner ON source_scan_runtime(owner);
             CREATE TABLE IF NOT EXISTS source_scan_lease (id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL,expires REAL NOT NULL);
             ''')
             db.execute('INSERT OR IGNORE INTO source_schema_migrations VALUES (?,?)',(2,sources.now()))
@@ -48,7 +96,7 @@ class Scans:
         if any(self.sources.policy.within(Path(source['resolved_path']),p) for p in self.excluded):raise ValueError('Application-managed storage cannot be scanned as a source')
         with self.store.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            existing=db.execute("SELECT id FROM source_scan_jobs WHERE source_id=? AND status IN ('Queued','Running')",(source_id,)).fetchone()
+            existing=db.execute("SELECT id FROM source_scan_jobs WHERE source_id=? AND status IN ('Queued','Running','Pausing','Paused')",(source_id,)).fetchone()
             if existing:return self.get(existing['id'])
             identity=uuid.uuid4().hex
             db.execute('INSERT INTO source_scan_jobs (id,source_id,root,full,created) VALUES (?,?,?,?,?)',(identity,source_id,source['resolved_path'],int(full),time.time()))
@@ -59,7 +107,17 @@ class Scans:
             row=db.execute('SELECT * FROM source_scan_jobs WHERE id=?',(identity,)).fetchone()
             if not row:raise KeyError(identity)
             result=dict(row)
-            result['files']=[dict(r) for r in db.execute('SELECT * FROM source_scan_files WHERE scan_id=? ORDER BY path',(identity,))]
+            result['files']=[]
+            for entry in db.execute("""SELECT f.*, s.size AS previous_size FROM source_scan_files f
+                    LEFT JOIN source_file_state s ON f.size IS NULL AND s.source_id=? AND s.root=?
+                    AND s.path=f.path AND s.document_id=f.document_id
+                    WHERE f.scan_id=? ORDER BY f.path""", (row['source_id'],row['root'],identity)):
+                item=dict(entry)
+                previous_size=item.pop('previous_size')
+                if item['size'] is None:
+                    item['size']=previous_size
+                result['files'].append(item)
+            result.update(scan_rate(db,row,result['files']))
         files=[f for f in result['files'] if f['change_kind']!='directory'];result['counts']={'discovered':len(files),'processed':sum(f['status']!='Pending' for f in files),
             'successful':sum(f['status']=='Indexed' for f in files),'skipped':sum(f['status']=='Skipped' for f in files),
             'failed':sum(f['status']=='Failed' for f in files),'needs_review':sum(bool(f['needs_review']) for f in files),
@@ -68,13 +126,41 @@ class Scans:
 
     def list(self,source_id=None):
         with self.store.db() as db:
-            rows=db.execute('SELECT id FROM source_scan_jobs'+(' WHERE source_id=?' if source_id else '')+' ORDER BY created DESC LIMIT 50',(source_id,) if source_id else ()).fetchall()
+            rows=db.execute("""SELECT id FROM source_scan_jobs WHERE (? IS NULL OR source_id=?)
+                AND (status IN ('Queued','Running','Pausing','Paused') OR id IN
+                    (SELECT id FROM source_scan_jobs WHERE (? IS NULL OR source_id=?) ORDER BY created DESC LIMIT 50))
+                ORDER BY created DESC""",(source_id,)*4).fetchall()
         return [{k:v for k,v in self.get(row['id']).items() if k!='files'} for row in rows]
+
+    def pause(self,identity):
+        with self.store.db() as db:
+            db.execute("""UPDATE source_scan_jobs SET status=CASE WHEN status='Queued' THEN 'Paused' ELSE 'Pausing' END
+                          WHERE id=? AND cancel=0 AND status IN ('Queued','Running')""",(identity,))
+        return self.get(identity)
+
+    def resume(self,identity):
+        job = self.get(identity)
+        if job['status'] == 'Paused':
+            source = self.sources.get(job['source_id'])
+            if not source['enabled']:
+                raise ValueError('Enable this source before continuing the scan.')
+            if source['accessibility'] != 'accessible':
+                raise ValueError(source['accessibility_message'])
+            if os.path.normcase(source['resolved_path']) != os.path.normcase(job['root']):
+                raise ValueError('The source folder changed. Cancel this scan and start a new one.')
+            with self.store.db() as db:
+                db.execute('UPDATE flow_ocr SET released=1 WHERE scan=?',(identity,))
+                db.execute("""UPDATE source_scan_jobs SET status='Queued',error=NULL,finished=NULL
+                              WHERE id=? AND status='Paused' AND cancel=0""",(identity,))
+        return self.get(identity)
 
     def cancel(self,identity):
         self.get(identity)
         with self.store.db() as db:
-            db.execute("UPDATE source_scan_jobs SET cancel=1,status=CASE WHEN status='Queued' THEN 'Cancelled' ELSE status END WHERE id=? AND status IN ('Queued','Running')",(identity,))
+            db.execute("""UPDATE source_scan_jobs SET cancel=1,
+                finished=CASE WHEN status IN ('Queued','Paused') THEN ? ELSE finished END,
+                status=CASE WHEN status IN ('Queued','Paused') THEN 'Cancelled' ELSE status END
+                WHERE id=? AND status IN ('Queued','Running','Pausing','Paused')""",(time.time(),identity))
         return self.get(identity)
 
     def lease(self,owner):
@@ -82,16 +168,19 @@ class Scans:
             db.execute('BEGIN IMMEDIATE')
             current=db.execute('SELECT * FROM source_scan_lease WHERE id=1').fetchone()
             if current and current['owner']!=owner and current['expires']>time.time():return False
+            if current and current['owner']==owner:
+                checkpoint_clock(db,owner)
             db.execute('INSERT OR REPLACE INTO source_scan_lease VALUES (1,?,?)',(owner,time.time()+30))
         return True
 
-    def checkpoint(self,job,owner):
+    def checkpoint(self,job,owner,between_files=False):
         if getattr(self,'stop_event',None) is not None and self.stop_event.is_set():raise Interrupted()
         with self.store.db() as db:
             lease=db.execute('SELECT * FROM source_scan_lease WHERE id=1').fetchone()
-            row=db.execute('SELECT cancel FROM source_scan_jobs WHERE id=?',(job['id'],)).fetchone()
+            row=db.execute('SELECT cancel,status FROM source_scan_jobs WHERE id=?',(job['id'],)).fetchone()
         if not lease or lease['owner']!=owner or lease['expires']<time.time():raise LeaseLost('Scan worker lease lost')
         if not row or row['cancel']:raise Cancelled('Cancellation requested')
+        if between_files and row['status']=='Pausing':raise PauseRequested()
         source=self.sources.get(job['source_id'])
         if not source['enabled']:raise Cancelled('Source disabled')
         if source['accessibility']!='accessible' or os.path.normcase(source['resolved_path'])!=os.path.normcase(job['root']):raise ValueError('Source is inaccessible or its registered target changed')
@@ -116,7 +205,11 @@ class Scans:
         resolved=path.resolve(strict=True)
         if not self.sources.policy.within(resolved,root):raise ValueError('Path escapes the registered source root')
         if any(self.sources.policy.within(resolved,p) for p in self.excluded):raise ValueError('Application-managed folder is excluded')
-        self.sources.policy.validate(str(path.parent if path.is_file() else path))
+        # checkpoint() revalidates the registered drive path against the policy
+        # and pins its resolved target to job['root']. Traversal uses that target
+        # (often a UNC path), so compare resolved paths on both sides here.
+        if not self.sources.policy.contains_resolved(resolved):
+            raise ValueError('Folder is outside the administrator-configured allowed roots')
         return resolved
 
     def handle_path(self,stream,path,root):
@@ -175,7 +268,7 @@ class Scans:
                         self.guard(db, owner)
                         inventory.index_file(db, job, relative, info, previous['fingerprint'], document['id'])
                         inventory.finish(db, job, relative, document)
-                    self.result(job, relative, 'unchanged', 'Skipped', document_id=document['id'], error=None)
+                    self.result(job, relative, 'unchanged', 'Skipped', document_id=document['id'], size=info.st_size, error=None)
                     return
             temporary, digest, info = self.snapshot(path, root, job, owner)
             supported = TEXT_EXTS | OFFICE_NATIVE | OFFICE_CONVERT | IMAGE_EXTS | {'pdf'}
@@ -183,7 +276,7 @@ class Scans:
                 with self.store.db() as db:
                     self.guard(db, owner)
                     inventory.index_file(db, job, relative, info, digest, error='Unsupported extension')
-                self.result(job, relative, 'unsupported', 'Skipped', error='Unsupported extension')
+                self.result(job, relative, 'unsupported', 'Skipped', size=info.st_size, error='Unsupported extension')
                 return
             kind = 'new'
             if previous:
@@ -201,10 +294,38 @@ class Scans:
             with self.store.db() as db:
                 self.guard(db, owner)
                 inventory.index_file(db, job, relative, info, digest, error=error)
-            self.result(job, relative, 'failed', 'Failed', error=error, needs_review=1)
+            self.result(job, relative, 'failed', 'Failed', size=getattr(info, 'st_size', None), error=error, needs_review=1)
+            return
         finally:
             if temporary:
                 temporary.unlink(missing_ok=True)
+
+        # The inventory and managed snapshot are durable before extraction.
+        self.dispatch(job,dict(path=relative, change_kind=kind, document_id=identity,
+                               size=info.st_size,mtime_ns=info.st_mtime_ns),root,owner)
+
+    def dispatch(self,job,entry,root,owner):
+        if getattr(self,'use_lanes',False):
+            with self.store.db() as db:
+                auto,paused=db.execute('SELECT auto,paused FROM flow_lanes WHERE lane=0').fetchone()
+                if paused or (not auto and not self.released):
+                    return False
+        if not getattr(self,'pool',None):
+            self.read_file(job,entry,root,owner)
+        else:
+            # Identical snapshots share a library document. Never OCR it twice concurrently.
+            key=entry['document_id']
+            if key in self.futures:
+                self.futures.pop(key).result()
+            if len(self.futures)>=self.capacity:
+                self.futures.pop(next(iter(self.futures))).result()
+            self.futures[key]=self.pool.submit(self.read_file,job,entry,root,owner)
+        return True
+
+    def drain(self):
+        for task in self.futures.values():
+            task.result()
+        self.futures.clear()
 
     def read_file(self, job, entry, root, owner):
         from .detect import IMAGE_EXTS
@@ -292,36 +413,95 @@ class Scans:
         job=self.get(identity);root=Path(job['root']);status='Completed';error=None
         with self.store.db() as db:
             self.guard(db,owner)
-            db.execute("UPDATE source_scan_jobs SET status='Running',started=COALESCE(started,?) WHERE id=?",(time.time(),identity))
+            claimed=db.execute("""UPDATE source_scan_jobs SET
+                status=CASE WHEN status='Pausing' THEN status ELSE 'Running' END,
+                started=COALESCE(started,?),finished=NULL,error=NULL
+                WHERE id=? AND status IN ('Queued','Running','Pausing')""",(time.time(),identity))
+            if not claimed.rowcount:return
+            legacy = job['started'] is not None
+            previous = max(0,time.time()-job['started']) if legacy else 0
+            db.execute("""INSERT INTO source_scan_runtime(scan_id,seconds,tick,owner,estimated)
+                VALUES(?,?,?,?,?) ON CONFLICT(scan_id) DO UPDATE SET
+                estimated=CASE WHEN tick IS NULL THEN estimated ELSE 1 END,
+                tick=excluded.tick,owner=excluded.owner""",
+                (identity,previous,time.monotonic(),owner,legacy))
+            self.use_lanes=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='flow_lanes'").fetchone())
+            self.capacity=db.execute("SELECT workers FROM flow_lanes WHERE lane=0").fetchone()[0] if self.use_lanes else 1
+            self.released=bool(db.execute('SELECT 1 FROM flow_ocr WHERE scan=? AND released=1',(identity,)).fetchone())
+            db.execute('DELETE FROM flow_ocr WHERE scan=?',(identity,))
+        self.pool=ThreadPoolExecutor(max_workers=self.capacity) if self.capacity>1 else None
+        self.futures={}
+        # Reopen the directory walk on resume without re-reading completed
+        # paths or converting their original results into incremental skips.
+        done={f['path'] for f in job['files'] if f['status']!='Pending' and f['change_kind']!='directory'}
         try:
-            self.checkpoint(job,owner);directories=[root]
+            self.checkpoint(job,owner,between_files=True)
+            recursive=self.sources.get(job['source_id']).get('recursive',1)
+            directories=[] if job['discovery_complete'] else [root]
             while directories:
-                directory=directories.pop();self.checkpoint(job,owner)
+                directory=directories.pop();self.checkpoint(job,owner,between_files=True)
                 try:
                     self.safe_path(directory,root)
                     with os.scandir(directory) as entries:
                         for entry in entries:
-                            self.checkpoint(job,owner);path=Path(entry.path)
+                            path=Path(entry.path)
+                            if str(path.relative_to(root)) in done:continue
+                            self.checkpoint(job,owner,between_files=True)
                             is_directory=False
                             try:
                                 is_directory=entry.is_dir(follow_symlinks=False)
                                 self.safe_path(path,root)
-                                if is_directory:directories.append(path)
+                                if is_directory:
+                                    if recursive:directories.append(path)
                                 elif entry.is_file(follow_symlinks=False):self.file(job,path,root,owner)
                             except (Cancelled,Interrupted):raise
                             except Exception as exc:self.result(job,str(path.relative_to(root)),'directory' if is_directory else 'excluded' if isinstance(exc,ValueError) else 'failed','Skipped' if isinstance(exc,ValueError) else 'Failed',error=str(exc) if isinstance(exc,ValueError) else 'Filesystem access failed',needs_review=1)
                 except (Cancelled,Interrupted):raise
-                except Exception:self.result(job,str(directory.relative_to(root)) or '.','directory','Failed',error='Cannot read source directory',needs_review=1)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    if isinstance(exc, PermissionError):
+                        reason = 'Read access denied. Check share and folder permissions for this Windows account.'
+                    elif isinstance(exc, FileNotFoundError):
+                        reason = 'Folder not found. Check the drive mapping and network connection.'
+                    elif isinstance(exc, OSError):
+                        reason = exc.strerror or 'Check the drive connection and folder permissions.'
+                        if getattr(exc, 'winerror', None):
+                            reason += f' (Windows error {exc.winerror})'
+                    else:
+                        reason = str(exc)
+                    self.result(job, str(directory.relative_to(root)), 'directory', 'Failed',
+                                error='Cannot read source directory. ' + reason, needs_review=1)
             with self.store.db() as db:db.execute('UPDATE source_scan_jobs SET discovery_complete=1 WHERE id=?',(identity,))
-            for entry in self.get(identity)['files']:
-                if entry['status'] == 'Pending' and entry['document_id']:
-                    self.read_file(job, entry, root, owner)
+            self.drain()
+            # Recover snapshots left pending by an interrupted scan, even if
+            # the original is no longer present during the resumed traversal.
+            with self.store.db() as db:
+                pending = db.execute("""SELECT * FROM source_scan_files WHERE scan_id=?
+                    AND status='Pending' AND document_id IS NOT NULL""", (identity,)).fetchall()
+            for entry in pending:
+                self.checkpoint(job,owner,between_files=True)
+                if not self.dispatch(job,entry,root,owner):
+                    with self.store.db() as db:
+                        db.execute('INSERT OR REPLACE INTO flow_ocr VALUES (?,0)',(identity,))
+                    raise PauseRequested()
+            self.drain()
         except Cancelled as exc:status='Cancelled';error=str(exc)
         except LeaseLost:return
+        except PauseRequested:status='Paused'
         except Interrupted:status='Queued';error='Worker stopped; scan will resume after restart'
         except Exception:status='Failed';error='Source became inaccessible or registration changed'
+        finally:
+            if self.pool:self.pool.shutdown(wait=True)
+            self.pool=None
         with self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
             self.guard(db,owner)
+            checkpoint_clock(db,owner,stop=True)
+            current=db.execute('SELECT status,cancel FROM source_scan_jobs WHERE id=?',(identity,)).fetchone()
+            if current['cancel']:
+                status='Cancelled';error='Cancellation requested'
+            elif status=='Paused' or (status=='Queued' and current['status']=='Pausing'):
+                db.execute("UPDATE source_scan_jobs SET status='Paused',finished=NULL,error=NULL WHERE id=?",(identity,))
+                return
             if status in ('Cancelled', 'Failed'):
                 db.execute("""UPDATE documents SET status='Failed', error=? WHERE status='Scan indexing'
                               AND id IN (SELECT document_id FROM inventory WHERE scan=?)""", (error, identity))
@@ -345,7 +525,12 @@ class Scans:
             try:
                 # We hold the only scan lease: resume interrupted runs idempotently.
                 with self.store.db() as db:
-                    row=db.execute("SELECT id FROM source_scan_jobs WHERE status IN ('Running','Queued') ORDER BY created LIMIT 1").fetchone()
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='flow_lanes'").fetchone():
+                        auto,paused=db.execute('SELECT auto,paused FROM flow_lanes WHERE lane=0').fetchone()
+                        if not paused and db.execute('SELECT 1 FROM flow_ocr WHERE released OR ? LIMIT 1',(auto,)).fetchone():
+                            db.execute("""UPDATE source_scan_jobs SET status='Queued' WHERE status='Paused' AND cancel=0
+                                AND id IN (SELECT scan FROM flow_ocr WHERE released OR ?)""",(auto,))
+                    row=db.execute("SELECT id FROM source_scan_jobs WHERE status IN ('Running','Queued','Pausing') ORDER BY created LIMIT 1").fetchone()
                 if row:self.run(row['id'],owner)
                 else:stop.wait(1)
             except Exception:stop.wait(1)

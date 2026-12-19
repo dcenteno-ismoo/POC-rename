@@ -1,4 +1,4 @@
-﻿<div class="bar"><h1>AI Beta</h1><button @click="reset" :disabled="busy">+ New conversation</button></div>
+﻿<div class="bar"><h1>AI Beta</h1><a class="btn" href="/api/flow/labels" title="Download reviewed labels only. No training runs automatically.">Export verified labels</a><button @click="reset" :disabled="busy">+ New conversation</button></div>
 <div class="split ai">
 <section class="stack">
  <div class="row"><select class="grow" aria-label="Conversation" v-model="current" :disabled="busy" @change="run(openChat)"><option value="">New conversation</option><option v-for="c in chats" :value="c.id">{{c.title}}</option></select>

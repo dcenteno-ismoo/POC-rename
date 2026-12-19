@@ -29,6 +29,17 @@ class SourcePolicy:
         try:return os.path.commonpath([os.path.normcase(str(path)),os.path.normcase(str(root))])==os.path.normcase(str(root))
         except ValueError:return False
 
+    def contains_resolved(self, path):
+        """For traversal only. New registrations still require a matching input path."""
+        for allowed in self.roots:
+            try:
+                if self.within(path, allowed.resolve(strict=True)):
+                    return True
+            except (OSError, RuntimeError):
+                # A different allowed drive may be disconnected.
+                continue
+        return False
+
     def validate(self,value):
         candidate=self.absolute(value)
         matches=[root for root in self.roots if self.within(candidate,root)]
@@ -51,6 +62,7 @@ class Sources:
     def __init__(self,store,policy):
         self.store=store;self.policy=policy
         with store.db() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS source_options(source TEXT PRIMARY KEY,recursive INTEGER DEFAULT 1)')
             # Module-owned migration ledger avoids changing Library's legacy user_version.
             db.execute('CREATE TABLE IF NOT EXISTS source_schema_migrations (version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL)')
             db.execute('BEGIN IMMEDIATE') if not db.in_transaction else None
@@ -66,7 +78,7 @@ class Sources:
     def now():return datetime.now(timezone.utc).isoformat()
 
     def get(self,identity):
-        with self.store.db() as db:row=db.execute('SELECT * FROM project_sources WHERE id=?',(identity,)).fetchone()
+        with self.store.db() as db:row=db.execute('SELECT *,COALESCE((SELECT recursive FROM source_options WHERE source=id),1) recursive FROM project_sources WHERE id=?',(identity,)).fetchone()
         if not row:raise KeyError(identity)
         result=dict(row);result['enabled']=bool(result['enabled'])
         try:
@@ -95,6 +107,8 @@ class Sources:
             with self.store.db() as db:
                 if identity:db.execute('UPDATE project_sources SET name=?,source_type=?,path=?,resolved_path=?,enabled=?,description=?,updated_at=? WHERE id=?',(name,kind,path,resolved,int(data.get('enabled',True)),description,now,source_id))
                 else:db.execute('INSERT INTO project_sources (id,name,source_type,path,resolved_path,enabled,description,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)',(source_id,name,kind,path,resolved,int(data.get('enabled',True)),description,now,now))
+                if 'recursive' in data:
+                    db.execute('INSERT OR REPLACE INTO source_options VALUES (?,?)',(source_id,int(data['recursive'])))
         except sqlite3.IntegrityError:raise ValueError('This folder is already registered')
         return self.get(source_id)
 

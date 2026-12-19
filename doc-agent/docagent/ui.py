@@ -14,16 +14,20 @@ PAGES={
 PAGES['rules'] = ('rules.html', 'Rules Builder', 'Edit document headings and reference rules, then test them on sample text.')
 PAGES['search'] = ('search.html', 'Search and Filter', 'Find documents by words, reference number or tag.')
 PAGES['files'] = ('files.html', 'Rename', 'Build naming and destination rules, then review and approve a batch.')
-NAV=[('sources','/sources'),('search','/search'),('files','/files'),('assistant','/assistant')]
+for key,title in [('processing','Processing'),('extraction','Data Extraction'),('classification','Classification')]:
+    PAGES[key]=('processing.html',title,'')
+NAV=[('processing','/processing'),('sources','/sources'),('extraction','/extraction'),('classification','/classification'),('search','/search'),('files','/files'),('assistant','/assistant')]
 
 
-ICONS = ['M3 6h7l2 2h9v12H3z M3 10h18','M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6','M4 16L16 4l4 4L8 20H4z M13 7l4 4 M13 20h8','M3 4h18v13H9l-5 4v-4H3z M7 9h10 M7 13h6']
+ICONS = ['M3 4h18M3 12h18M3 20h18M8 2v4M16 10v4M10 18v4','M3 6h7l2 2h9v12H3z M3 10h18','M5 3h10l4 4v14H5zM9 11h6M9 15h4','M3 3h9l9 9-9 9-9-9z M8 8h.1','M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6','M4 16L16 4l4 4L8 20H4z M13 7l4 4 M13 20h8','M3 4h18v13H9l-5 4v-4H3z M7 9h10 M7 13h6']
 
 
 def workspace(page, title, template):
+    active=page
+    if page in ('classification','extraction'):page='processing'
     links = []
     for (key, url), path in zip(NAV, ICONS):
-        current = ' aria-current="page"' if key == page else ''
+        current = ' aria-current="page"' if key == active else ''
         label = 'Search &amp; Filter' if key == 'search' else escape(PAGES[key][1])
         links.append(f'<a href="{url}"{current}><svg viewBox="0 0 24 24" aria-hidden="true">'
                      f'<path d="{path}"/></svg>{label}</a>')
@@ -80,7 +84,13 @@ Vue.createApp({{setup(){{
   try{{await action()}}catch(e){{error.value=e.message}}finally{{busy.value=false}}
  }}
  {(STATIC/'file-actions.js').read_text('utf-8')}
- const common={{busy,error,notice,run,viewer,fileDialog,viewFile,unlockFile,revealFile,copyValue}}
+ function scanSpeed(job){{
+  const rate=job?.average_gb_min
+  if(!Number.isFinite(rate))return '—'
+  const value=rate>0&&rate<0.001?'<0.001':rate.toLocaleString('en-US',{{minimumFractionDigits:2,maximumFractionDigits:3}})
+  return (job.speed_estimated?'≈ ':'')+value+' GB/min'
+ }}
+ const common={{busy,error,notice,run,viewer,fileDialog,viewFile,unlockFile,revealFile,copyValue,scanSpeed}}
  {(STATIC/(page+'.js')).read_text('utf-8')}
 }}}}).mount('#workspace')
 </script></body></html>"""

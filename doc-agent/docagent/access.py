@@ -8,7 +8,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 SECRET = secrets.token_bytes(32)
 COOKIE = 'rich_workspace'
 PUBLIC = {'/assets/vue.global.prod.js', '/assets/workspace.css', '/search', '/api/search', '/assets/app.css'}
-MODULES = {'/', '/documents', '/sources', '/assistant', '/rules', '/files', '/library', '/training'}
+MODULES = {'/processing','/extraction','/classification','/', '/documents', '/sources', '/assistant', '/rules', '/files', '/library', '/training'}
 PASSWORD_HASH = 'b03ddf3ca2e714a6548e7495e2a03f5e824eaac9837cd7f159c67b90fb4b7342'
 
 

@@ -1,5 +1,7 @@
 <div class="bar"><h1>Files</h1><a class="btn" href="/api/files/report"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Export status to Excel</a></div>
-<div class="tabs"><button :class="{selected:tab==='sources'}" @click="tab='sources'">Sources</button><button :class="{selected:tab==='activity'}" @click="tab='activity'">File status</button></div>
+<div class="tabs" role="group" aria-label="Files sections">
+ <button v-for="(label,key) in sections" :key="key" :class="{selected:tab===key}" :aria-pressed="tab===key" :disabled="busy" @click="tab=key">{{label}}</button>
+</div>
 <p role="alert" v-if="error" class="error">{{error}}</p>
 <p role="status" v-if="notice" class="notice">{{notice}}</p>
 <section v-if="tab==='sources'">
@@ -19,42 +21,98 @@
  </form>
  <div class="empty" v-else-if="!sources.length"><h3>{{busy?'Checking folders…':'No source folders yet'}}</h3><p class="muted">Add a local or network folder to index its files and subfolders.</p></div>
  <div v-else class="table"><table><thead><tr><th>Source</th><th>Access</th><th>Last scan</th><th>Files</th><th>Actions</th></tr></thead><tbody>
- <tr v-for="s in sources" :key="s.id"><td><strong>{{s.name}}</strong><small>{{s.path}}</small><small>{{s.description}}</small></td>
+ <tr v-for="s in sources" :key="s.id"><td><label class="row"><input type="checkbox" :value="s.id" v-model="scanSelection" :disabled="!s.enabled"><strong>{{s.name}}</strong></label><small>{{s.recursive===0?'Top level only':'Includes subfolders'}}</small><small>{{s.path}}</small><small>{{s.description}}</small></td>
  <td><span class="badge" :class="{good:s.enabled&&s.accessibility==='accessible'}">{{s.enabled?s.accessibility:'Disabled'}}</span><small v-if="s.accessibility!=='accessible'">{{s.accessibility_message}}</small></td>
  <td>{{s.last_scan_at?new Date(s.last_scan_at).toLocaleString():'Never'}}</td><td>{{s.indexed_files}}</td>
- <td><div class="row"><button @click="edit(s)">Edit</button><button :disabled="busy||!s.enabled||s.accessibility!=='accessible'" @click="scan(s)">Scan</button></div></td></tr>
+ <td><div class="row"><button @click="edit(s)">Edit</button><button :disabled="busy" @click="toggleSource(s)">{{s.enabled?'Disable':'Enable'}}</button><button v-if="s.enabled&&s.accessibility!=='accessible'" :disabled="busy" @click="run(refresh)">Retry</button><button :disabled="busy||!s.enabled||s.accessibility!=='accessible'" @click="scan(s)">Scan</button></div></td></tr>
  </tbody></table></div>
- <div class="bar" v-if="configured"><label class="row"><input type="checkbox" v-model="full">Full rescan</label><div class="row"><button :disabled="busy" @click="run(refresh)">Refresh</button><button id="scan-all" :disabled="busy||!sources.some(s=>s.enabled)" @click="scan()">Scan all enabled</button></div></div>
- <p class="muted" v-if="configured">Scans include subfolders and leave original files in place.</p>
+ <div class="bar" v-if="configured"><label class="row"><input type="checkbox" v-model="full">Full rescan</label><div class="row"><button :disabled="busy" @click="run(refresh)">Refresh</button><button :disabled="busy||!scanSelection.length" @click="scan(null,true)">Scan selected</button><button id="scan-all" :disabled="busy||!sources.some(s=>s.enabled)" @click="scan()">Scan all enabled</button></div></div>
+ <p class="muted" v-if="configured">Scans leave original files in place. <a href="/processing">Configure OCR and processing triggers →</a></p>
 </section>
+<div v-if="tab!=='sources'" class="bar">
+ <h2>{{sections[tab]}}</h2>
+ <div class="row">
+  <div class="file-metric" role="group" aria-label="Statistics by">
+   <button :aria-pressed="!bySize" @click="bySize=false">File count</button>
+   <button :aria-pressed="bySize" @click="bySize=true">File size</button>
+  </div>
+  <button :disabled="busy" @click="run(refresh)">Refresh</button>
+ </div>
+</div>
 <section v-if="tab==='activity'">
- <div class="bar"><h2>Scan activity</h2><button @click="run(refresh)">Refresh</button></div>
- <label>Recent scans<select v-model="selected" @change="run(loadJob)"><option value="">Choose a scan</option><option v-for="j in jobs" :value="j.id">{{new Date(j.created*1000).toLocaleString()}} · {{j.status}} · {{j.root}}</option></select></label>
+ <p v-if="!jobs.length && !busy" class="empty">Start a scan from Sources to see its activity here.</p>
+ <label v-if="jobs.length">Recent scans<select v-model="selected" :disabled="busy" @change="run(loadJob)"><option v-for="j in jobs" :key="j.id" :value="j.id">{{new Date(j.created*1000).toLocaleString()}} · {{j.status}} · {{j.root}}</option></select></label>
  <section id="scan-result" class="panel" v-if="job">
- <div class="bar"><h3>{{job.status}} · {{job.full?'Full rescan':'Incremental scan'}}</h3><button v-if="running" @click="cancel">Cancel scan</button></div>
+ <div class="bar"><h3 role="status">{{job.cancel && running?'Cancelling':job.status}} · {{job.full?'Full rescan':'Incremental scan'}}</h3>
+  <div class="row" v-if="!job.cancel && (running || job.status==='Paused')">
+   <button v-if="job.status==='Paused'" class="solid" :disabled="busy" @click="controlScan('resume')">Continue scan</button>
+   <button v-else :disabled="busy || job.status==='Pausing'" @click="controlScan('pause')">Pause scan</button>
+   <button :disabled="busy" @click="controlScan('cancel')">Cancel scan</button>
+  </div>
+ </div>
+ <div class="row scan-speed">
+  <div><small>Average scan speed</small><strong>{{scanSpeed(job)}}</strong></div>
+  <small v-if="job.missing_sizes">Unavailable because some file sizes are missing.</small>
+  <small v-else-if="job.elapsed_seconds">{{formatSize(job.scanned_bytes)}} scanned · {{job.elapsed_seconds.toFixed(1)}} seconds {{job.speed_estimated?'elapsed · Estimated, may include pauses':'active'}}<br>Includes OCR time. Skipped files are excluded.</small>
+  <small v-else>Waiting for scan timing.</small>
+ </div>
  <small>{{job.root}}</small><progress v-if="running" aria-label="Scan progress"></progress>
- <p>{{Object.entries(job.counts).map(([key,n])=>key.replaceAll('_',' ')+' '+n).join(' · ')}}</p>
+ <p v-if="job.status==='Paused'" class="muted">Progress saved. Continue here or check the OCR queue in Processing.</p>
+ <p v-else-if="job.status==='Pausing' && !job.cancel" class="muted">Finishing the current file before pausing…</p>
+ <p v-else-if="running && !job.cancel" class="muted">Files are indexed and read according to your processing settings. Counts increase as the scan finds more files.</p>
+ <div class="stats scan-counts" role="group" aria-label="Filter scan results">
+  <button v-for="(label,key) in scanLabels" :key="key" :aria-pressed="scanFilter===key" @click="scanFilter=scanFilter===key?'':key">
+   <b>{{bySize && key!=='directory_errors'?sizeLabel(scanSizes[key]):job.counts[key]}}</b>{{label}}
+  </button>
+ </div>
  <p v-if="job.error" class="error">{{job.error}}</p>
- <details><summary>Scan details</summary><div v-for="f in job.files" class="preview"><strong>{{f.path}}</strong><small> · {{f.change_kind}} · {{f.status}} {{f.needs_review?' · Needs review':''}}</small>
+ <div class="bar"><h3 aria-live="polite">{{scanLabels[scanFilter] || 'All scan results'}} ({{scanRows.length}})<span v-if="bySize && scanFilter!=='directory_errors'"> · {{sizeLabel(selectedSize)}}</span></h3>
+  <button v-if="scanFilter" @click="scanFilter=''">Clear filter</button>
+ </div>
+ <small v-if="bySize && scanSizes.discovered.missing">+ marks a partial total. Size unavailable for {{scanSizes.discovered.missing}} file(s) in this scan.</small>
+ <p v-if="!scanRows.length" class="muted">{{scanFilter?'No matching results for this scan.':'No results yet.'}}</p>
+ <div v-for="f in scanRows.slice(0,scanLimit)" :key="f.path" class="preview"><strong>{{f.path==='.'?job.root:f.path}}</strong><small> · {{f.change_kind}} · {{f.status==='Indexed'?'Successful':f.status}} {{f.needs_review?' · Needs review':''}}</small>
+ <small v-if="bySize && f.change_kind!=='directory'"> · {{formatSize(f.size)}}</small>
  <p v-if="f.confidence!=null">OCR confidence {{Math.round(100*f.confidence)}}%</p><p class="error" v-if="f.error">{{f.error}}</p>
- <button v-if="f.document_id" @click="viewFile(f.document_id,'document')">View content</button> <a class="link" v-if="f.document_id" :href="'/documents?document='+encodeURIComponent(f.document_id)">Inspect document</a></div></details></section>
- <h2>File status</h2>
- <div class="stats"><button v-for="s in states" :aria-pressed="state===s" @click="state=state===s?'':s"><b>{{files.filter(f=>f.state===s).length}}</b>{{s}}</button></div>
+ <button v-if="f.document_id" @click="viewFile(f.document_id,'document')">View content</button> <button v-if="f.document_id" @click="viewFile(f.document_id,'document','details')">Document details</button></div>
+ <button v-if="scanRows.length>scanLimit" @click="scanLimit+=100">Show more</button>
+ </section>
+</section>
+<section v-if="tab==='status'">
+ <small>Current status across all scanned folders<span v-if="bySize"> · Original file sizes at last scan</span></small>
+ <div class="stats file-counts" role="group" aria-label="Filter by file status"><button v-for="s in states" :key="s" :aria-pressed="state===s" @click="state=state===s?'':s"><b>{{bySize?sizeLabel(stateSizes[s]):stateCounts[s] || 0}}</b>{{s}}</button></div>
+ <p v-if="bySize" aria-live="polite"><strong>{{sizeLabel(selectedSize)}}</strong> across {{filtered.length}} matching files
+  <small v-if="Object.values(stateSizes).some(t=>t.missing)"> · + marks a partial total. Missing sizes are excluded.</small>
+ </p>
  <label>Filter files<input type="search" v-model="term" placeholder="Name, path, author, checksum or tag"></label>
- <div class="table"><table><thead><tr><th>File</th><th>Status</th><th>Created by</th><th>Tags</th><th>Actions</th></tr></thead><tbody>
+ <div class="table"><table><thead><tr><th>File</th><th v-if="bySize">Size</th><th>Status</th><th>Created by</th><th>Tags</th><th>Actions</th></tr></thead><tbody>
  <tr v-for="f in filtered.slice(0,limit)" :key="f.id"><td><details><summary>{{f.current_name}}</summary><small>{{f.previous_folder}} / {{f.previous_name}}</small><small>{{f.output}}</small><small>{{f.id}} · {{f.code}}</small></details></td>
- <td>{{f.state}}<small class="error">{{f.error}}</small></td><td>{{f.author}}<small>{{f.created?.slice(0,10)}}</small></td><td>{{f.evidence}}</td>
+ <td v-if="bySize">{{formatSize(f.size)}}</td><td>{{f.state}}<small class="error">{{f.error}}</small></td><td>{{f.author}}<small>{{f.created?.slice(0,10)}}</small></td><td>{{f.evidence}}</td>
  <td><div class="row file-tools"><button v-if="f.document_id" @click="viewFile(f.id)">View content</button><button @click="viewFile(f.id,'file','locations')">File locations</button></div></td></tr></tbody></table></div>
- <small>{{filtered.length}} files</small> <button v-if="filtered.length>limit" @click="limit+=100">Show more</button>
+ <small aria-live="polite">{{filtered.length}} files</small> <button v-if="state || term" @click="state='';term=''">Clear filters</button> <button v-if="filtered.length>limit" @click="limit+=100">Show more</button>
 </section>
 
+<dialog ref="setupScan"><div class="stack">
+ <div class="bar"><h2>Start scan &amp; index</h2><button @click="setupScan.close()">Cancel</button></div>
+ <div class="preview">{{scanTarget?.path||(scanSubset?scanSelection.length+' selected sources':'All enabled sources')}} · {{full?'Full rescan':'Incremental scan'}}</div>
+ <small>Trigger changes apply to this workspace, including existing queues. Paused lanes stay paused.</small>
+ <label v-for="l in plan">{{l.title}} {{l.paused?'· Paused':''}}<select v-model="l.auto"><option :value="1">Automatic</option><option :value="0">Manual</option></select></label>
+ <small>Renaming always requires batch approval.</small>
+ <p class="error" v-if="error">{{error}}</p>
+ <button class="solid" :disabled="busy" @click="beginScan">Start scan</button>
+</div></dialog>
 <dialog ref="editor"><form id="source-form" class="stack" @submit.prevent="save">
  <div class="bar"><h2>{{draft.id?'Edit folder':'Add folder'}}</h2><button type="button" @click="editor.close()">Cancel</button></div>
  <label>Folder name<input v-model.trim="draft.name" required maxlength="120" placeholder="Procurement"></label>
  <label>Source type<select v-model="draft.source_type"><option value="local">Local folder</option><option value="network">Network / NAS folder</option></select></label>
- <label>Absolute path<input v-model.trim="draft.path" required maxlength="4096"></label>
+ <div class="row">
+  <label class="grow">Folder path<input v-model.trim="draft.path" required maxlength="4096" :disabled="busy" placeholder="Paste a local or network path"></label>
+  <button v-if="canBrowse" type="button" @click="browse()" :disabled="busy">Browse…</button>
+ </div>
+ <small v-if="busy && notice" role="status">{{notice}}</small>
  <small>Use a folder under a configured source root.</small>
  <label>Description<textarea v-model="draft.description" maxlength="2000"></textarea></label>
+ <label class="row"><input type="checkbox" v-model="draft.recursive">Include subfolders</label>
  <label class="row"><input type="checkbox" v-model="draft.enabled">Enabled</label>
  <span class="error" v-if="error">{{error}}</span>
  <div class="row"><button class="solid" :disabled="busy">Save folder</button><button class="danger" v-if="draft.id" type="button" :disabled="busy" @click="remove">Remove registration</button></div>

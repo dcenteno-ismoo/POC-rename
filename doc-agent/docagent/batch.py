@@ -84,7 +84,7 @@ def document_type(text):
     return kind
 
 
-def fields(row):
+def fields(row, classifier=None):
     text = row['body'] or ''
     name = Path(row['relative'])
     tags = row['tags'].split('|') if row['tags'] else []
@@ -93,7 +93,8 @@ def fields(row):
         match = re.search(r'(?im)^\s*(?:' + label + r')\s*[:|#]\s*([^\n|]+)', text)
         return match[1].strip() if match else ''
 
-    kind = document_type(text)
+    indexed_name = row['indexed_name'] if 'indexed_name' in row.keys() else name.name
+    kind = classifier.kind(text, indexed_name) if classifier else document_type(text)
     item = dict(id=row['id'], digest=row['digest'], file=name.name, type=kind,
                 path=str(Path(row['root']) / name), text=text, state=row['state'],
                 currentFolder=(Path(row['root']) / name).parent.name,

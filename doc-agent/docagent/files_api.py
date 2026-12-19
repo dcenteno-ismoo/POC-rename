@@ -19,13 +19,68 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from pydantic import BaseModel, Field
-from . import config, inventory, batch
+from . import config, inventory, batch, classification, batch_rules, flow
+import hashlib
+
+
+def has_flow(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='flow_jobs'").fetchone())
+
+
+def stamp(fields):
+    return hashlib.sha256(json.dumps(fields,sort_keys=True).encode()).hexdigest()
 from .library_api import store
 from .pipeline import process_file
 from .record import sha256_file
 from .ui import render_page
 
 router = APIRouter()
+
+
+def remember(db, kind, data):
+    db.execute("""CREATE TABLE IF NOT EXISTS rule_versions (
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, created TEXT NOT NULL, data TEXT NOT NULL)""")
+    previous = db.execute('SELECT data FROM rule_versions WHERE kind=? ORDER BY id DESC LIMIT 1', (kind,)).fetchone()
+    encoded = json.dumps(data, sort_keys=True, ensure_ascii=False)
+    if not previous or previous[0] != encoded:
+        db.execute('INSERT INTO rule_versions(kind,created,data) VALUES (?,?,?)',
+                   (kind, datetime.now().astimezone().isoformat(timespec='seconds'), encoded))
+
+
+def capture_rules(db):
+    for table, kind in [('batch_settings','Rename and maps'), ('classification_settings','Classification')]:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+            row = db.execute(f'SELECT data FROM {table} WHERE id=1').fetchone()
+            if row:
+                remember(db, kind, json.loads(row[0]))
+    tags = [list(row) for row in db.execute('SELECT * FROM tag_rules ORDER BY rowid')]
+    if tags:
+        remember(db, 'Tags', tags)
+
+
+@router.get('/api/files/versions')
+def rule_versions():
+    with store.db() as db:
+        rows=[dict(row) for row in db.execute('SELECT id,kind,created FROM rule_versions ORDER BY id DESC')]
+        if has_flow(db):
+            for row in db.execute('SELECT rowid,name,version,saved FROM flow_versions'):
+                rows.append(dict(id=-row[0],kind=row[1]+' · v'+str(row[2]),created=datetime.fromtimestamp(row[3]).astimezone().isoformat(timespec='seconds')))
+        return sorted(rows,key=lambda x:x['created'],reverse=True)
+
+
+@router.get('/api/files/versions/{revision}')
+def export_version(revision: int):
+    with store.db() as db:
+        if revision<0:
+            row=db.execute('SELECT config FROM flow_versions WHERE rowid=?',(-revision,)).fetchone()
+        else:
+            row = db.execute('SELECT data FROM rule_versions WHERE id=?', (revision,)).fetchone()
+    if not row:
+        raise HTTPException(404, 'Rule version not found.')
+    return Response(row[0], media_type='application/json',
+                    headers={'Content-Disposition': f'attachment; filename="rules-{revision}.json"'})
+
+
 with store.db() as connection:
     inventory.initialize(connection)
     connection.execute('CREATE TABLE IF NOT EXISTS batch_settings (id INTEGER PRIMARY KEY, data TEXT)')
@@ -57,6 +112,7 @@ def save_settings(settings: dict):
                 raise HTTPException(409, 'Scan changed. Refresh the batch.')
         db.execute("INSERT OR IGNORE INTO file_tags SELECT document_id,tag,'Batch rule' FROM batch_tags")
         db.execute('INSERT OR REPLACE INTO batch_settings VALUES (1,?)', (json.dumps(settings),))
+        remember(db, 'Rename and maps', settings)
     return {'saved': True}
 
 
@@ -92,6 +148,32 @@ class Draft(BaseModel):
 
 @router.post('/api/files/drafts')
 def create_draft(body: Draft):
+    return create_batch(body)
+
+
+@router.get('/api/files/classification/template')
+def classification_template(book: str=''):
+    rules=None
+    if book:
+        with store.db() as db:
+            row=db.execute('SELECT rules FROM classification_books WHERE id=?',(book,)).fetchone()
+        if not row:
+            raise HTTPException(404,'No saved workbook for this batch.')
+        rules=json.loads(row[0])
+    return Response(batch_rules.template(rules),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    headers={'Content-Disposition':'attachment; filename="Classification-rules.xlsx"'})
+
+
+@router.post('/api/files/drafts/excel')
+def excel_draft(file: UploadFile, selection: str = Form(...)):
+    try:
+        body=Draft.model_validate_json(selection)
+    except ValueError:
+        raise HTTPException(400,'Check the selected batch files.') from None
+    return create_batch(body,batch_rules.parse(file.file))
+
+
+def create_batch(body, rules=None):
     identity = uuid.uuid4().hex
     created = datetime.now().astimezone().isoformat(timespec='seconds')
     name = body.name.strip() or 'Batch ' + identity[:8].upper()
@@ -109,12 +191,15 @@ def create_draft(body: Draft):
             if not db.execute('INSERT OR IGNORE INTO rename_queue VALUES (?,?,?,?,?)',
                               (item.id, item.digest, identity, name, created)).rowcount:
                 raise HTTPException(409, 'A selected file already belongs to a batch. Refresh the list.')
+        if rules:
+            batch_rules.save(db,identity,name,created,rules)
     return {'id': identity, 'name': name}
 
 
 @router.delete('/api/files/drafts/{identity}')
 def discard_draft(identity: str):
     with store.db() as db:
+        batch_rules.discard(db,identity)
         db.execute('DELETE FROM rename_queue WHERE draft_id=?', (identity,))
     return {'removed': True}
 
@@ -130,7 +215,10 @@ def listing():
             draft = drafts.setdefault(row['draft_id'], dict(id=row['draft_id'], name=row['name'],
                                                            created=row['created'], ids=[]))
             draft['ids'].append(row['inventory_id'])
-        return {'states': inventory.STATES, 'files': list(inventory.files(db)),
+        has_scans = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_scan_jobs'").fetchone()
+        scanning = bool(has_scans and db.execute(
+            "SELECT 1 FROM source_scan_jobs WHERE status IN ('Queued','Running','Pausing') LIMIT 1").fetchone())
+        return {'states': inventory.STATES, 'files': list(inventory.files(db)), 'scanning': scanning,
                 'batchSize': batch_limit(db), 'drafts': list(drafts.values()),
                 'rules': db.execute('SELECT count(*) FROM tag_rules').fetchone()[0]}
 
@@ -160,7 +248,7 @@ def file_details(kind: str, identity: str):
                     locations.append(dict(id=row['id'], target=target, path=path, state=row['state']))
         return dict(document=doc_id if doc else None, text=doc['text'] or '' if doc else '',
                     filename=Path(rows[0]['relative']).name if kind == 'file' or not doc else doc['filename'],
-                    locations=locations)
+                    locations=locations,fields=[dict(j,source=row['root']) for row in rows for j in db.execute('SELECT * FROM flow_jobs WHERE file=?',(row['id'],))] if has_flow(db) else [])
 
 
 def explorer_path(identity, target):
@@ -250,10 +338,44 @@ def rename(identity: str):
     return {'state': state, 'output': output, 'error': error}
 
 
-@router.get('/api/files/batch')
-def batch_data():
+@router.get('/api/files/classification')
+def get_classification():
     with store.db() as db:
-        rows = db.execute("""SELECT i.*, d.path, s.text AS body,
+        return dict(config=classification.load(db).config, defaults=classification.DEFAULTS)
+
+
+@router.put('/api/files/classification')
+def save_classification(data: dict):
+    if 'rules' not in data:
+        raise HTTPException(400, 'Provide the classification rule list.')
+    model = classification.Classifier(data)
+    with store.db() as db:
+        db.execute('CREATE TABLE IF NOT EXISTS classification_settings (id INTEGER PRIMARY KEY, data TEXT)')
+        db.execute('INSERT OR REPLACE INTO classification_settings VALUES (1,?)', (json.dumps(model.config),))
+        remember(db, 'Classification', model.config)
+        if has_flow(db):
+            rules=flow.definitions(db)
+            if rules[flow.TYPE].method=='Document type':
+                flow.enqueue(db,flow.TYPE)
+                flow.cascade(db,rules,flow.TYPE,None)
+    return model.config
+
+
+@router.post('/api/files/classification/test')
+def test_classification(data: dict):
+    model = classification.Classifier(data)
+    text, name = data.get('text',''), data.get('filename','')
+    if not isinstance(text,str) or not isinstance(name,str) or not (text.strip() or name.strip()):
+        raise HTTPException(400, 'Enter document text or a filename.')
+    kind, reason = model.classify(text, name)
+    return dict(name=kind, code=model.codes[kind], reason=reason)
+
+
+@router.get('/api/files/batch')
+def batch_data(draft: str = ''):
+    with store.db() as db:
+        classifier = classification.load(db)
+        rows = db.execute("""SELECT i.*, d.path, d.filename AS indexed_name, s.text AS body,
             (SELECT group_concat(tag,'|') FROM file_tags WHERE document_id=i.document_id AND evidence!='Batch rule') tags,
             (SELECT evidence FROM file_tags WHERE document_id=i.document_id AND evidence!='Batch rule' LIMIT 1) keyword
             FROM inventory i JOIN documents d ON d.id=i.document_id
@@ -261,7 +383,33 @@ def batch_data():
             WHERE i.state IN (?,?,?) ORDER BY i.relative COLLATE NOCASE""",
             (inventory.READY, inventory.REJECTED, inventory.RENAMED)).fetchall()
         saved = db.execute('SELECT data FROM batch_settings WHERE id=1').fetchone()
-    return dict(settings=json.loads(saved[0]) if saved else {}, files=[batch.fields(row) for row in rows], done=inventory.RENAMED,
+        snapshots={r['inventory_id']:r for r in db.execute(
+            'SELECT * FROM classified_files WHERE batch_id=?',(draft,))} if draft else {}
+        extra_fields=sorted({key for book in db.execute('SELECT rules FROM classification_books')
+                             for key in json.loads(book[0]) if key not in
+                             (batch_rules.TYPE,batch_rules.CLIENT,batch_rules.CREATED)})
+        for r in db.execute('SELECT DISTINCT kind FROM classified_files'):
+            classifier.codes.setdefault(r['kind'],'')
+        processing=has_flow(db)
+        extracted=flow.values_for(db) if processing else {}
+        field_types={r.name:r.dtype for r in flow.definitions(db).values() if r.enabled} if processing else {}
+        blocked={x[0] for x in db.execute("SELECT DISTINCT file FROM flow_jobs WHERE state='Review'")} if processing else set()
+        sources={x[0]:x[1] for x in db.execute('SELECT id,name FROM project_sources')} if processing else {}
+    files=[]
+    for row in rows:
+        snapshot=snapshots.get(row['id'])
+        item=batch.fields(row, None if snapshot else classifier)
+        fields=extracted.get(row['id'],{})
+        item.update(sourceId=row['source'],processed=fields,revision=stamp(fields),ambiguous=row['id'] in blocked)
+        if flow.TYPE in fields:
+            item['type']=fields[flow.TYPE]
+            classifier.codes.setdefault(item['type'],'')
+        if snapshot and snapshot['document_id']==row['document_id']:
+            item.update(type=snapshot['kind'],batchClient=snapshot['client'],creationDate=snapshot['created'],
+                        batchFields=json.loads(snapshot['fields']))
+        files.append(item)
+    return dict(settings=json.loads(saved[0]) if saved else {}, files=files,
+                fields=list(field_types),dateFields=[k for k,v in field_types.items() if v=='Date'],sources=sources,types=classifier.codes, extraFields=extra_fields, done=inventory.RENAMED,
                 root=str(config.OUT_DIR / 'Docs'))
 
 
@@ -270,12 +418,13 @@ def history():
     batches = {}
     with store.db() as db:
         for row in db.execute("""SELECT h.*, (SELECT name FROM rename_names WHERE batch_id=h.batch_id) name,
+                                 (SELECT id FROM classification_books WHERE id=h.draft_id) book,
                                  CASE WHEN h.inventory_id IS NULL THEN
                                     (SELECT i.id FROM inventory i WHERE i.output=h.output LIMIT 1)
                                    ELSE (SELECT i.id FROM inventory i WHERE i.id=h.inventory_id AND i.digest=h.digest)
                                  END identity
                                  FROM rename_history h ORDER BY h.rowid DESC"""):
-            item = batches.setdefault(row['batch_id'], dict(id=row['batch_id'], name=row['name'], created=row['created'],
+            item = batches.setdefault(row['batch_id'], dict(id=row['batch_id'], name=row['name'], created=row['created'],book=row['book'],
                                                              succeeded=0, failed=0, skipped=0, files=[]))
             item['files'].append(dict(id=row['identity'], original=row['original'], status=row['status'],
                                       output=row['output'], error=row['error']))
@@ -284,6 +433,7 @@ def history():
 
 
 class Approval(BaseModel):
+    revision: str=''
     id: str
     digest: str
     folder: str
@@ -335,6 +485,10 @@ def approve(request: Batch):
             if row and row['digest'] == item.digest and row['state'] == inventory.RENAMED:
                 status = 'Skipped'
                 output = row['output']
+            elif has_flow(db) and (db.execute("SELECT 1 FROM flow_jobs WHERE file=? AND state='Review'",(item.id,)).fetchone()
+                    or (item.revision and item.revision!=stamp(flow.inputs(db,item.id)))):
+                status='Failed'
+                error='Processed fields changed or a relationship needs review. Refresh the batch.'
             elif (not row or row['digest'] != item.digest or row['state'] != item.state
                   or row['state'] not in (inventory.READY, inventory.REJECTED)
                   or (reserved[0] if reserved else None) != request.draft):
@@ -398,9 +552,11 @@ def test_input(file: UploadFile | None = None, text: str = Form(''),
                 if hit:
                     tags.append(tag)
                     keyword = keyword or hit.group()[:160]
+        with store.db() as db:
+            classifier = classification.load(db)
         fields = batch.fields(dict(body=text, relative=relative.replace('\\','/'), root='', path=str(sample),
                                    tags='|'.join(tags), keyword=keyword, state='Test', created=created,
-                                   id='test-'+uuid.uuid4().hex, digest=sha256_file(sample) if file else None))
+                                   id='test-'+uuid.uuid4().hex, digest=sha256_file(sample) if file else None), classifier)
         if file is None:
             fields.pop('bookError', None)
         return fields
@@ -458,6 +614,12 @@ def report():
             counts[row['state']] += 1
             append_text(sheet, [row[key] for key in ('previous_name','state','previous_folder','previous_name',
                         'current_folder','current_name','error','id','code','created','author','tags')])
+        if has_flow(db):
+            fields=book.create_sheet('Processed fields')
+            fields.append(['File UUID','File','Field','Value','Status','Version','Evidence','Related UUID'])
+            for row in db.execute("""SELECT j.file,i.relative,j.name,j.value,j.state,j.version,j.evidence,j.related
+                                    FROM flow_jobs j JOIN inventory i ON i.id=j.file"""):
+                append_text(fields,list(row))
     summary.append(['Status', 'File count'])
     for state in inventory.STATES:
         summary.append([state, counts[state]])
@@ -519,6 +681,7 @@ def apply_rules(file: UploadFile):
         with store.db() as db:
             db.execute('DELETE FROM tag_rules')
             db.executemany('INSERT INTO tag_rules VALUES (?,?,?)', rules)
+            remember(db, 'Tags', rules)
             db.execute('DELETE FROM file_tags')
             for row in db.execute('SELECT document_id AS id, text AS search_text FROM document_search'):
                 inventory.tag_document(db, row['id'], row['search_text'])
@@ -538,23 +701,50 @@ def search_page(request: Request):
 
 
 @router.get('/api/search')
-def search(q: str = '', tag: str = '', lifecycle: str = '', offset: int = 0, source: str = '', kind: str = ''):
+def search(q: str = '', tag: str = '', lifecycle: str = '', offset: int = 0, source: str = '', kind: str = '',
+           book: str = '', client: str = '', created: str = '',field: str='',value: str='',comparison: str='equals'):
     from .documents_api import library
     if len(q) > 500 or offset < 0:
         raise HTTPException(400, 'Check search length and page number.')
-    if not (q.strip() or tag.strip() or lifecycle or source or kind):
+    if not (q.strip() or tag.strip() or lifecycle or source or kind or book or client or created or field):
         with store.db() as db:
+            names=[r.name for r in flow.definitions(db).values() if r.enabled] if has_flow(db) else []
+            types = list(classification.load(db).codes)
+            if names:
+                types.extend(v for v, in db.execute("SELECT DISTINCT value FROM flow_jobs WHERE name='Document Type' AND value!=''") if v not in types)
+            books = [dict(r) for r in db.execute('SELECT id,name,created FROM classification_books ORDER BY created DESC')]
+            book_types = [r[0] for r in db.execute('SELECT DISTINCT kind FROM classified_files ORDER BY kind')]
             sources = []
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_sources'").fetchone():
                 sources = [dict(row) for row in db.execute('SELECT id,name FROM project_sources ORDER BY name')]
             tags = [r[0] for r in db.execute('SELECT DISTINCT tag FROM file_tags ORDER BY tag')]
         from .source_setup import needs_setup
         return dict(items=[], total=0, states=inventory.STATES, sources=sources, tags=tags,
+                    fields=names,
                     setup_required=needs_setup(store),
-                    types=['Purchase order','Sales order','RFQ','Quotation','Invoice','Other'])
+                    types=types,books=books,bookTypes=book_types)
     tokens = re.findall(r'\w+', q)[:20]
     params = []
     conditions = []
+    if field:
+        op={'equals':'v.value=? COLLATE NOCASE','contains':'instr(lower(v.value),lower(?))>0',
+            'greater':'CAST(v.value AS REAL)>CAST(? AS REAL)','less':'CAST(v.value AS REAL)<CAST(? AS REAL)'}.get(comparison)
+        if not op:raise HTTPException(400,'Unknown field comparison.')
+        match="v.name=? AND v.state IN ('Matched','Verified')"
+        params.append(field)
+        if comparison in ('greater','less') and value:
+            with store.db() as check_db:
+                rule=flow.definitions(check_db).get(field)
+                if not rule or rule.dtype!='Number':flow.invalid('Select a numeric field for this comparison.')
+            try:value=flow.typed(value,'Number')
+            except ValueError:flow.invalid('Enter a number.')
+        if value:
+            match+=' AND '+op
+            params.append(value)
+        if source:
+            match+=' AND f.source=?'
+            params.append(source)
+        conditions.append('d.id IN (SELECT f.document_id FROM flow_jobs v JOIN inventory f ON v.file=f.id WHERE '+match+')')
     if tag.strip():
         conditions.append('EXISTS (SELECT 1 FROM file_tags t WHERE t.document_id=d.id AND t.tag=? COLLATE NOCASE)')
         params.append(tag.strip())
@@ -563,9 +753,27 @@ def search(q: str = '', tag: str = '', lifecycle: str = '', offset: int = 0, sou
                           + (' AND i.state=?' if lifecycle else '')
                           + (' AND i.source=?' if source else '') + ')')
         params.extend(v for v in (lifecycle, source) if v)
-    if kind:
-        conditions.append('document_type(s.text)=?')
-        params.append(kind)
+    scoped = bool(book or client.strip() or created)
+    if scoped:
+        tests=[]
+        match_params=[]
+        for key,value in [('batch_id',book),('client',client.strip()),('created',created),('kind',kind)]:
+            if value:
+                tests.append('cf.'+key+'=?')
+                match_params.append(value)
+        params.extend(match_params)
+        conditions.append('d.id IN (SELECT cf.document_id FROM classified_files cf WHERE '+' AND '.join(tests)+')')
+    elif kind:
+        with store.db() as type_db:
+            if has_flow(type_db):
+                conditions.append("""(EXISTS (SELECT 1 FROM inventory f JOIN flow_jobs j ON j.file=f.id
+                    WHERE f.document_id=d.id AND (?='' OR f.source=?) AND j.name='Document Type' AND j.value=?)
+                    OR (NOT EXISTS (SELECT 1 FROM inventory f JOIN flow_jobs j ON j.file=f.id WHERE f.document_id=d.id
+                    AND (?='' OR f.source=?) AND j.name='Document Type' AND j.value!='') AND document_type(s.text,d.filename)=?))""")
+                params.extend((source,source,kind,source,source,kind))
+            else:
+                conditions.append('document_type(s.text,d.filename)=?')
+                params.append(kind)
     if tokens and library.fts:
         table = 'document_search_fts'
         excerpt = "snippet(document_search_fts, 2, '', '', ' ... ', 36)"
@@ -584,12 +792,39 @@ def search(q: str = '', tag: str = '', lifecycle: str = '', offset: int = 0, sou
         query += ' WHERE ' + ' AND '.join(conditions)
     with store.db() as db:
         db.execute('BEGIN')
-        db.create_function('document_type', 1, batch.document_type)
+        classifier = classification.load(db)
+        # SQLite masks exceptions raised by a user-defined function. Preserve
+        # pattern timeouts and stop evaluating subsequent records on failure.
+        failure = []
+        def classify(text, filename):
+            if not failure:
+                try:
+                    return classifier.kind(text, filename)
+                except HTTPException as exc:
+                    failure.append(exc)
+            return None
+        db.create_function('document_type', 2, classify)
         total = db.execute('SELECT count(*) ' + query, params).fetchone()[0]
-        rows = db.execute(f'SELECT d.id,d.filename,{excerpt} AS excerpt {query} ORDER BY {order},d.id LIMIT 30 OFFSET ?',
+        if failure:
+            raise failure[0]
+        rows = db.execute(f'SELECT d.id,d.filename,s.text,{excerpt} AS excerpt {query} ORDER BY {order},d.id LIMIT 30 OFFSET ?',
                           (*params, offset))
         items = []
+        processing=has_flow(db)
         for row in rows:
+            processed=[dict(x) for x in db.execute("""SELECT DISTINCT j.name,j.value FROM flow_jobs j JOIN inventory i
+                ON i.id=j.file WHERE i.document_id=? AND (?='' OR i.source=?) AND j.state IN ('Matched','Verified')""",
+                (row['id'],source,source))] if processing else []
             tags = db.execute('SELECT tag FROM file_tags WHERE document_id=?', (row['id'],))
-            items.append(dict(id=row['id'],filename=row['filename'], excerpt=row['excerpt'], tags=[r[0] for r in tags]))
+            matches=[]
+            if scoped:
+                matches=[dict(r) for r in db.execute(
+                    'SELECT DISTINCT b.name,cf.kind,cf.client,cf.created FROM classified_files cf '
+                    'JOIN classification_books b ON b.id=cf.batch_id WHERE cf.document_id=? AND '+' AND '.join(tests),
+                    (row['id'],*match_params))]
+            items.append(dict(id=row['id'],filename=row['filename'], excerpt=row['excerpt'],
+                              type=matches[0]['kind'] if matches else kind or next((p['value'] for p in processed if p['name']==flow.TYPE),None) or classifier.kind(row['text'],row['filename']),
+                              processed=processed,classifications=matches,tags=[r[0] for r in tags]))
+        if failure:
+            raise failure[0]
     return dict(items=items, total=total, states=inventory.STATES)

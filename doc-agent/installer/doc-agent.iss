@@ -56,6 +56,7 @@ Type: files; Name: "{app}\data-location.txt"
 [Code]
 var
   DataPage: TInputDirWizardPage;
+  PreviousFolder: String;
 
 procedure InitializeWizard;
 begin
@@ -64,6 +65,7 @@ begin
     'This folder holds uploads, results, lookup.xlsx and the document index. Setup keeps this folder when you uninstall.',
     False, '');
   DataPage.Add('');
+  PreviousFolder := GetPreviousData('DataDirectory', '');
   DataPage.Values[0] := ExpandConstant('{param:DATADIR|}');
   if DataPage.Values[0] = '' then
     DataPage.Values[0] := GetPreviousData('DataDirectory', ExpandConstant('{localappdata}\Project RICH\doc-agent-data'));
@@ -105,6 +107,14 @@ begin
     if Problem <> '' then begin
       MsgBox(Problem, mbError, MB_OK);
       Result := False;
+    end else if (PreviousFolder <> '') and
+        (CompareText(AddBackslash(ExpandFileName(PreviousFolder)), AddBackslash(DataPage.Values[0])) <> 0) then begin
+      Result := MsgBox('Your previous workspace is in ' + PreviousFolder + '.' + #13#10 +
+        'Choosing another folder will not move your documents, scan progress or saved rules.' + #13#10 +
+        'Use the different folder anyway?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    end else if (PreviousFolder <> '') and not DirExists(PreviousFolder) then begin
+      Result := MsgBox('The previous data folder is unavailable. Check the drive before continuing.' + #13#10 +
+        'Create an empty workspace here?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
     end;
   end;
 end;

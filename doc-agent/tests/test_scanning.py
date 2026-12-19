@@ -34,6 +34,82 @@ class ScanTests(unittest.TestCase):
         job=self.engine.queue(self.source['id'],full);self.engine.run(job['id'],self.owner)
         return self.engine.get(job['id'])
 
+    def test_scan_speed_active_minutes_and_skips(self):
+        self.text()
+        self.text('second.txt','PO-0002')
+        job=self.engine.queue(self.source['id'])
+        identity=job['id']
+        self.assertIsNone(job['average_gb_min'])
+        with patch('docagent.scanning.time.monotonic',return_value=100) as clock:
+            def pause_in_read(*args):
+                clock.return_value=110
+                self.engine.lease(self.owner)
+                self.engine.pause(identity)
+                clock.return_value=120
+                return acquire(*args)
+            with patch('docagent.acquire.acquire',side_effect=pause_in_read):
+                self.engine.run(identity,self.owner)
+            with self.store.db() as db:
+                db.execute('UPDATE source_scan_files SET size=1000000000 WHERE scan_id=?',(identity,))
+            clock.return_value=900
+            paused=self.engine.get(identity)
+            self.assertEqual(paused['status'],'Paused')
+            self.assertEqual(paused['elapsed_seconds'],20)
+            self.assertEqual(paused['average_gb_min'],3)
+            self.assertFalse(paused['speed_estimated'])
+            restored=Scans(self.sources)
+            restored.resume(identity)
+            clock.return_value=950
+            original=restored.drain
+            def finish():
+                clock.return_value=990
+                self.assertAlmostEqual(restored.get(identity)['average_gb_min'],1,places=5)
+                original()
+            with patch.object(restored,'drain',side_effect=finish):
+                restored.run(identity,self.owner)
+        self.assertEqual(restored.get(identity)['elapsed_seconds'],60)
+        self.assertAlmostEqual(restored.get(identity)['average_gb_min'],1,places=5)
+        skipped=self.run_scan()
+        self.assertEqual(skipped['counts']['skipped'],2)
+        self.assertEqual(skipped['average_gb_min'],0)
+
+    def test_legacy_scan_speed_estimates(self):
+        self.text()
+        job=self.run_scan()
+        with self.store.db() as db:
+            db.execute('DELETE FROM source_scan_runtime')
+            db.execute('UPDATE source_scan_jobs SET started=100,finished=220')
+            db.execute('UPDATE source_scan_files SET size=3000000000')
+        result=self.engine.get(job['id'])
+        self.assertTrue(result['speed_estimated'])
+        self.assertEqual(result['average_gb_min'],1.5)
+        with self.store.db() as db:
+            db.execute('UPDATE source_scan_jobs SET finished=started')
+        self.assertIsNone(self.engine.get(job['id'])['average_gb_min'])
+
+    def test_file_sizes_survive_skips_and_upgrade(self):
+        from docagent import inventory
+        self.text()
+        self.text('duplicate.txt')
+        (self.folder/'unreadable.exe').write_bytes(b'12345')
+        (self.folder/'zero.exe').write_bytes(b'')
+        expected = {f.name:f.stat().st_size for f in self.folder.iterdir()}
+        for _ in range(2):
+            job = self.run_scan()
+            self.assertEqual({f['path']:f['size'] for f in job['files']}, expected)
+            with self.store.db() as db:
+                self.assertEqual({f['relative']:f['size'] for f in inventory.files(db)}, expected)
+        with self.store.db() as db:
+            db.execute("UPDATE source_scan_files SET size=NULL WHERE scan_id=? AND status='Skipped'", (job['id'],))
+            db.execute("ALTER TABLE inventory DROP COLUMN size")
+        with self.store.db() as db:
+            inventory.initialize(db)
+            sizes = {f['relative']:f['size'] for f in inventory.files(db)}
+        self.assertEqual(sizes['order.txt'],expected['order.txt'])
+        self.assertIsNone(sizes['unreadable.exe'])
+        prior = self.engine.get(job['id'])
+        self.assertEqual({f['path']:f['size'] for f in prior['files']}, sizes)
+
     def test_first_repeat_modified_full_and_original_integrity(self):
         path=self.text();before=path.read_bytes();mtime=path.stat().st_mtime_ns
         first=self.run_scan();self.assertEqual(first['status'],'Completed');self.assertEqual(first['counts']['successful'],1)
@@ -71,6 +147,38 @@ class ScanTests(unittest.TestCase):
         retry=self.run_scan();self.assertEqual(retry['counts']['failed'],1)
         self.assertFalse(any(r['status']=='Scan indexing' for r in self.store.search()))
 
+    def test_mapped_root_is_scanned_by_its_resolved_location(self):
+        # Simulate a mapped drive whose registered path resolves to a UNC share.
+        alias = self.base / 'mapped'
+        real_resolve = Path.resolve
+        def resolve(path, *args, **kwargs):
+            if path.is_relative_to(alias):
+                path = self.folder / path.relative_to(alias)
+            return real_resolve(path, *args, **kwargs)
+        (self.folder / 'orders').mkdir()
+        self.text('orders/order.txt')
+        self.sources.policy = SourcePolicy([str(alias)])
+        with patch.object(Path, 'resolve', resolve):
+            self.source = self.sources.save(dict(name='Mapped', source_type='network',
+                                                path=str(alias)), self.source['id'])
+            with self.assertRaises(ValueError):
+                self.sources.policy.validate(str(self.folder))
+            result = self.run_scan()
+            self.assertEqual(result['counts']['directory_errors'], 0, result['files'])
+            self.assertEqual(result['counts']['successful'], 1)
+            with self.assertRaises(ValueError):
+                self.engine.safe_path(self.base, self.folder)
+
+    def test_directory_access_denied_explains_the_problem(self):
+        original = self.engine.safe_path
+        def denied(path, root):
+            if path == root:
+                raise PermissionError()
+            return original(path, root)
+        with patch.object(self.engine, 'safe_path', denied):
+            result = self.run_scan()
+        self.assertIn('access denied', result['files'][0]['error'].lower())
+
     def test_inaccessible_file_does_not_stop_other_files(self):
         self.text('good.txt');bad=self.text('denied.txt','PO-0002')
         original=self.engine.snapshot
@@ -87,6 +195,45 @@ class ScanTests(unittest.TestCase):
         self.engine.run(queued['id'],self.owner)
         results=self.engine.get(queued['id']);self.assertEqual(results['counts']['successful'],2)
         self.assertEqual(len(self.store.search()),1)
+
+    def test_pause_after_current_file_then_continue_after_restart(self):
+        for i in range(3):
+            self.text(f'order{i}.txt', f'PO-010{i}')
+        job = self.engine.queue(self.source['id'], full=True)
+        identity = job['id']
+        def pause_in_read(*args):
+            self.engine.pause(identity)
+            return acquire(*args)
+        with patch('docagent.acquire.acquire', side_effect=pause_in_read):
+            self.engine.run(identity, self.owner)
+        paused = self.engine.get(identity)
+        self.assertEqual(paused['status'], 'Paused')
+        self.assertIsNone(paused['finished'])
+        self.assertEqual(paused['counts']['successful'], 1)
+        completed = paused['files'][0]
+        restored = Scans(Sources(Store(self.base/'library'), SourcePolicy([str(self.folder)])))
+        self.assertEqual(restored.queue(self.source['id'])['id'], identity)
+        restored.run(identity, self.owner)
+        self.assertEqual(restored.get(identity)['status'], 'Paused')
+        self.assertEqual(restored.resume(identity)['status'], 'Queued')
+        with patch.object(restored, 'snapshot', wraps=restored.snapshot) as snapshot:
+            restored.run(identity, self.owner)
+        result = restored.get(identity)
+        self.assertEqual(snapshot.call_count, 2)
+        self.assertEqual(result['status'], 'Completed')
+        self.assertEqual(result['counts']['successful'], 3)
+        self.assertIn(completed, result['files'])
+        self.assertEqual(restored.resume(identity)['status'], 'Completed')
+
+    def test_queued_pause_and_cancel(self):
+        identity = self.engine.queue(self.source['id'])['id']
+        self.assertEqual(self.engine.pause(identity)['status'], 'Paused')
+        self.sources.set_enabled(self.source['id'], False)
+        with self.assertRaises(ValueError):
+            self.engine.resume(identity)
+        self.assertEqual(self.engine.cancel(identity)['status'], 'Cancelled')
+        self.engine.run(identity, self.owner)
+        self.assertEqual(self.engine.resume(identity)['status'], 'Cancelled')
 
     def test_resume_interrupted_and_cancel(self):
         path=self.text();job=self.engine.queue(self.source['id'])
@@ -119,6 +266,24 @@ class ScanTests(unittest.TestCase):
         for file in result['files']:
             document=self.store.get(file['document_id']);self.assertTrue(document['sources']);self.assertEqual(document['review_status'],'Pending')
 
+    def test_first_file_searchable_before_second_snapshot(self):
+        from docagent import documents_api, files_api
+        library = documents_api.DocumentLibrary(self.store)
+        self.text('first.txt', 'PO-1001')
+        self.text('second.txt', 'PO-1002')
+        snapshot = self.engine.snapshot
+        visible = []
+
+        def record_search(*args):
+            visible.append(files_api.search(q='Supply')['total'])
+            return snapshot(*args)
+
+        with patch.object(documents_api, 'library', library), patch.object(files_api, 'store', self.store), patch.object(
+                self.engine, 'snapshot', side_effect=record_search):
+            result = self.run_scan()
+        self.assertEqual(visible, [0, 1])
+        self.assertEqual(result['counts']['successful'], 2)
+
     def test_inventory_before_read_and_report_by_source_path(self):
         from io import BytesIO
         from openpyxl import load_workbook
@@ -131,15 +296,17 @@ class ScanTests(unittest.TestCase):
             db.executemany('INSERT INTO tag_rules VALUES (?,?,?)', [
                 ('keyword', 'example', 'EX'), ('regex', r'PO-\d+', 'Order')])
 
+        inventory_sizes = []
         def inspect_inventory(*args):
             with self.store.db() as db:
                 rows = list(inventory.files(db))
-            self.assertEqual(len(rows), 3)
+            inventory_sizes.append(len(rows))
             self.assertTrue(all(row['digest'] for row in rows))
             return acquire(*args)
 
         with patch('docagent.acquire.acquire', side_effect=inspect_inventory):
             result = self.run_scan()
+        self.assertEqual(inventory_sizes[0], 1)
         self.assertEqual(result['counts']['successful'], 2)
         self.run_scan()
         with patch.object(files_api, 'store', self.store):

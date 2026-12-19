@@ -14,6 +14,8 @@ STATES = [INDEXED, READY, FAILED, RENAMED, REJECTED]
 
 
 def initialize(db):
+    from . import batch_rules
+    batch_rules.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS inventory (
           id TEXT PRIMARY KEY, source TEXT, root TEXT, relative TEXT, digest TEXT,
@@ -39,6 +41,13 @@ def initialize(db):
 
     # Preserve results from versions that tracked only the output and error.
     db.execute('BEGIN IMMEDIATE')
+    migrate_size = 'size' not in {row[1] for row in db.execute('PRAGMA table_info(inventory)')}
+    if migrate_size:
+        db.execute('ALTER TABLE inventory ADD COLUMN size INTEGER')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='source_scan_files'").fetchone():
+            db.execute("""UPDATE inventory SET size=(
+                SELECT f.size FROM source_scan_files f
+                WHERE f.scan_id=inventory.scan AND f.path=inventory.relative)""")
     columns = {row[1] for row in db.execute('PRAGMA table_info(rename_history)')}
     for column in ('status', 'inventory_id', 'digest', 'draft_id'):
         if column not in columns:
@@ -54,8 +63,14 @@ def initialize(db):
             AND i.root=s.root AND i.relative=s.path)'''):
             job = dict(id=row['last_scan_id'], source_id=row['source_id'], root=row['root'])
             index_file(db, job, row['path'], digest=row['fingerprint'], document=row['document_id'])
-            db.execute('UPDATE inventory SET state=? WHERE source=? AND root=? AND relative=?',
-                       (READY, row['source_id'], row['root'], row['path']))
+            db.execute('UPDATE inventory SET state=?, size=? WHERE source=? AND root=? AND relative=?',
+                       (READY, row['size'], row['source_id'], row['root'], row['path']))
+        if migrate_size:
+            # Older incremental scans omitted sizes for unchanged files.
+            db.execute("""UPDATE inventory SET size=(
+                SELECT s.size FROM source_file_state s WHERE s.source_id=inventory.source
+                AND s.root=inventory.root AND s.path=inventory.relative AND s.fingerprint=inventory.digest)
+                WHERE size IS NULL AND digest IS NOT NULL""")
 
 
 def index_file(db, job, relative, info=None, digest=None, document=None, error=None):
@@ -70,11 +85,11 @@ def index_file(db, job, relative, info=None, digest=None, document=None, error=N
             if db.execute('SELECT 1 FROM checksum_codes WHERE digest=?', (digest,)).fetchone():
                 break
     db.execute("""
-        INSERT INTO inventory(id,source,root,relative,created,digest,document_id,scan,state,error)
-        VALUES(?,?,?,?,?,?,?,?,?,?)
+        INSERT INTO inventory(id,source,root,relative,created,digest,document_id,scan,state,error,size)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(source,root,relative) DO UPDATE SET
           created=excluded.created, scan=excluded.scan, document_id=excluded.document_id,
-          digest=excluded.digest,
+          digest=excluded.digest, size=excluded.size,
           error=CASE WHEN digest=excluded.digest AND state=? AND excluded.error IS NULL
                      THEN error ELSE excluded.error END,
           author=CASE WHEN digest=excluded.digest THEN author END,
@@ -82,7 +97,8 @@ def index_file(db, job, relative, info=None, digest=None, document=None, error=N
           state=CASE WHEN digest=excluded.digest AND state IN (?,?) AND excluded.error IS NULL
                      THEN state ELSE excluded.state END
     """, (uuid.uuid4().hex, job['source_id'], job['root'], relative, created, digest, document,
-          job['id'], FAILED if error else INDEXED, error, REJECTED, RENAMED, REJECTED))
+          job['id'], FAILED if error else INDEXED, error, getattr(info, 'st_size', None),
+          REJECTED, RENAMED, REJECTED))
 
 
 def compile_rule(kind, pattern):
