@@ -1,0 +1,38 @@
+﻿<div class="bar"><h1>AI Beta</h1><a class="btn" href="/api/flow/labels" title="Download reviewed labels only. No training runs automatically.">Export verified labels</a><button @click="reset" :disabled="busy">+ New conversation</button></div>
+<div class="split ai">
+<section class="stack">
+ <div class="row"><select class="grow" aria-label="Conversation" v-model="current" :disabled="busy" @change="run(openChat)"><option value="">New conversation</option><option v-for="c in chats" :value="c.id">{{c.title}}</option></select>
+ <button v-if="current" class="plain danger" @click="remove" :disabled="busy">Delete</button></div>
+ <div id="messages" ref="messages" aria-live="polite">
+ <div v-if="!turns.length&&!asking" class="panel"><h2>Ask about indexed files</h2>
+ <p class="muted">Search processed documents and check the supporting excerpts.</p>
+ <div class="stack"><button v-for="prompt in prompts" @click="question=prompt;input.focus()">{{prompt}}</button></div></div>
+ <template v-for="turn in turns" :key="turn.request_id">
+ <article class="bubble user">{{turn.question}}</article>
+ <article class="bubble">
+ <p v-if="turn.status==='pending'">Looking up records…</p>
+ <button v-else-if="turn.status==='error'" :disabled="busy" @click="send(turn.question,turn.request_id)">Retry reply</button>
+ <template v-else-if="turn.response">
+ <p v-if="turn.response.message">{{turn.response.message}}</p>
+ <div v-for="claim in turn.response.claims"><p>{{claim.text}}</p><button class="plain" v-for="r in claim.references" @click="reveal(r.document_id)">{{r.filename}}</button></div>
+ <small>{{turn.response.scope}}</small></template>
+ </article></template>
+ <article v-if="asking" class="bubble user">{{asking}}</article>
+ </div>
+ <p role="alert" v-if="error" class="error">{{error}}</p>
+ <small v-if="asking">Checking supporting documents…</small>
+ <form id="compose" class="stack" @submit.prevent="send(question)">
+ <textarea id="question" ref="input" required maxlength="2000" rows="3" aria-label="Message" v-model="question" :disabled="busy||pending" placeholder="Ask about documents, then follow up…" @keydown.enter.exact="enter"></textarea>
+ <div class="row"><small class="grow">Shift + Enter for a new line</small><button id="send" class="solid" :disabled="busy||pending||!question.trim()">Send</button></div></form>
+</section>
+<section id="reference-panel" class="panel" style="margin:0;align-self:start">
+ <h2>Supporting documents</h2>
+ <p class="muted" v-if="!references.length">Sources will appear here with the answer.</p>
+ <article class="source" v-for="[id,refs] in references" :id="'source-'+id">
+ <strong>{{refs[0].filename}}</strong>
+ <details><summary>{{refs.length}} supporting excerpts</summary>
+ <div v-for="r in refs"><small>{{r.review_status}} · {{r.processing_status}} · {{r.location}}</small>
+ <blockquote>{{r.excerpt}}</blockquote>
+ <a class="link" :href="r.url" v-if="r.url&&!r.unavailable" target="_blank" rel="noopener">Inspect document</a><small v-else>Source unavailable</small></div></details></article>
+ <a class="link" href="/documents">Browse documents</a>
+</section></div>

@@ -16,6 +16,7 @@ import re
 from dataclasses import dataclass, field
 
 RULES: list[tuple[str, str, re.Pattern]] = [
+    ("Invoice", "Invoice", re.compile(r"\b(?:tax\s+|commercial\s+|sales\s+)?invoices?\b", re.I)),
     ("Request For Quotation", "Proposal", re.compile(r"\bproposals?\b", re.I)),
     ("Purchase Order", "Purchase Order", re.compile(r"\bpurchase\s*orders?\b", re.I)),
     ("Purchase Requisition", "Purchase Requisition", re.compile(r"\bpurchase\s*requisitions?\b", re.I)),
@@ -31,7 +32,12 @@ class Category:
     also: list[str] = field(default_factory=list)    # other categories whose words also appear
 
 
-def find_category(lines: list[str]) -> Category | None:
+def find_category(lines: list[str], configured=None) -> Category | None:
+    from .references import heading_category
+    heading=heading_category(lines, configured)
+    if heading:
+        name,index,text=heading
+        return Category(name=name, keyword=text, line_no=index, evidence=text)
     first: dict[str, tuple[int, int, str]] = {}       # category -> (line, column, line text)
     for i, ln in enumerate(lines):
         for name, _kw, rx in RULES:

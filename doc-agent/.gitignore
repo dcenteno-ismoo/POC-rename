@@ -15,3 +15,6 @@ lookup.xlsx
 
 # evaluation output
 report.csv
+
+# local Windows installer builds
+dist/

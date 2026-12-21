@@ -9,16 +9,73 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
 from . import __version__, config
+from .document_auth import authorized
+from .filenames import matching_po
 from .pipeline import process_file
+from .ui import render_page
 
 app = FastAPI(title="doc-agent", version=__version__)
+from .upgrades import protect
+
+# Router imports initialize several schemas. Finish all migrations before
+# allowing the scanner, HTTP requests or document workers to write anything.
+with protect(config.ROOT) as upgrading:
+    from .training import router as training_router, connection as training_connection
+    from .library_api import router as library_router, start_worker, stop as library_stop, store
+    from .sources_api import router as sources_router
+    from .documents_api import router as documents_router
+    from .rules_api import router as rules_router
+    from .files_api import router as files_router, capture_rules
+    from . import flow, flow_api
+    if upgrading:
+        from .sources import Sources
+        from .scanning import Scans
+        Scans(Sources(store, None))  # Schema only, no folder probes or scan jobs.
+        with training_connection():
+            pass
+        with store.db() as db:
+            capture_rules(db)
+            flow.initialize(db)
+
+app.include_router(flow_api.router)
+
+app.include_router(training_router)
+app.include_router(library_router)
+app.include_router(sources_router)
+app.include_router(documents_router)
+app.include_router(rules_router)
+from .access import gate
+app.middleware('http')(gate)
+app.include_router(files_router)
+
+@app.on_event('startup')
+def library_startup():
+    start_worker()
+    flow.start(store,library_stop)
+    from .sources_api import start_scanner
+    start_scanner()
+
+@app.on_event('shutdown')
+def library_shutdown():
+    library_stop.set()
+    from .sources_api import scan_stop
+    scan_stop.set()
 STATIC = Path(__file__).parent / "static"
 _uploads: dict[str, list[tuple[Path, str]]] = {}     # batch -> [(saved file, original name)]
 _preview: dict[str, dict[str, dict]] = {}
+
+
+def related_po(request, number):
+    if request is not None:
+        try:
+            authorized(request, required=False)
+        except HTTPException as exc:
+            raise ValueError('Unlock Documents before resolving related purchase orders.') from exc
+    return matching_po(number)
 
 SAFE = re.compile(r"[^A-Za-z0-9._ ()\-]+")
 
@@ -36,7 +93,37 @@ def _safe_name(name: str) -> str:
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
-    return (STATIC / "index.html").read_text(encoding="utf-8")
+    return render_page('renamer')
+
+
+@app.get('/assets/vue.global.prod.js')
+def vue_runtime():
+    return FileResponse(STATIC/'vue.global.prod.js', media_type='application/javascript')
+
+
+@app.get('/assets/workspace.css')
+def workspace_style():
+    return FileResponse(STATIC/'workspace.css', media_type='text/css')
+
+
+@app.get('/assets/app.css')
+def shared_styles():
+    return FileResponse(STATIC/'app.css',media_type='text/css')
+
+
+@app.get('/assets/document-info.js')
+def document_info_script():
+    return FileResponse(STATIC/'document-info.js',media_type='application/javascript')
+
+
+@app.get('/assets/document-workspace.js')
+def document_workspace_script():
+    return FileResponse(STATIC/'document-workspace.js',media_type='application/javascript')
+
+
+@app.get('/assets/progress.js')
+def progress_script():
+    return FileResponse(STATIC / 'progress.js', media_type='application/javascript')
 
 
 @app.post("/api/batch")
@@ -48,7 +135,7 @@ def new_batch() -> dict:
 
 
 @app.post("/api/batch/{batch}/file")
-def upload_one(batch: str, file: UploadFile = File(...)) -> dict:
+def upload_one(batch: str, file: UploadFile = File(...), request: Request = None) -> dict:
     out = _batch_dir(batch)
     if not out.exists():
         raise HTTPException(404, "unknown batch")
@@ -66,13 +153,14 @@ def upload_one(batch: str, file: UploadFile = File(...)) -> dict:
     # preview only: read the file and show everything; nothing is renamed or written yet
     uploads = _uploads.setdefault(batch, [])
     uploads.append((src, original))
-    r = process_file(src, original, out, config.REVIEW_DIR / batch, _preview.setdefault(batch, {}), dry_run=True)
+    r = process_file(src, original, out, config.REVIEW_DIR / batch, _preview.setdefault(batch, {}),
+                     dry_run=True, related_po=lambda number: related_po(request, number))
     r.upload_id = len(uploads) - 1
     return r.to_dict()
 
 
 @app.post("/api/batch/{batch}/proceed")
-def proceed(batch: str) -> list[dict]:
+def proceed(batch: str, request: Request = None) -> list[dict]:
     """Rename for real: renamed copies go to the out folder, failures go to the review folder."""
     out = _batch_dir(batch)
     if not out.exists():
@@ -83,7 +171,8 @@ def proceed(batch: str) -> list[dict]:
     taken: dict[str, dict] = {}
     results = []
     for i, (src, original) in enumerate(_uploads.get(batch, [])):
-        r = process_file(src, original, out, config.REVIEW_DIR / batch, taken)
+        r = process_file(src, original, out, config.REVIEW_DIR / batch, taken,
+                         related_po=lambda number: related_po(request, number))
         r.upload_id = i
         d = r.to_dict()
         if r.held_with:
@@ -157,7 +246,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args()
-    url = f"http://127.0.0.1:{a.port}"
+    url = f"http://127.0.0.1:{a.port}/search"
     print(f"doc-agent {__version__}  ->  {url}   (Ctrl+C to stop)")
     print(f"renamed files: {config.OUT_DIR}")
     if not a.no_browser:

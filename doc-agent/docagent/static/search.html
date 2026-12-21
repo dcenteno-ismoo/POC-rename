@@ -1,0 +1,48 @@
+<div class="bar"><h1>Search &amp; Filter</h1>
+<form id="lock" hidden action="/lock" method="post"><button>Lock workspace</button></form>
+<a id="unlock" href="/sources" class="btn">Unlock workspace</a></div>
+<section class="panel row" v-if="setup" aria-label="First-time setup">
+ <div class="grow"><h3>Set up your document folders</h3>
+ <small>Choose which folders Project RICH can scan on this PC. You can also do this later in Files.</small></div>
+ <a class="btn" href="/sources">Set up folders</a><button class="plain" @click="later">Later</button>
+</section>
+<form @submit.prevent="search(0)">
+ <div class="searchbar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg>
+ <input type="search" v-model="filters.q" maxlength="500" aria-label="Search documents" placeholder="Search filenames, text or references">
+ <button class="solid" :disabled="busy">Search</button></div>
+ <div class="filters">
+ <label>Source<select v-model="filters.source" @change="search(0)"><option value="">All sources</option><option v-for="s in sources" :value="s.id">{{s.name}}</option></select></label>
+ <label>Document type<select v-model="filters.kind" @change="search(0)"><option value="">All types</option><option v-for="kind in (filters.book||filters.client||filters.created?bookTypes:types)">{{kind}}</option></select></label>
+ <label>Tag<input list="tags" v-model="filters.tag" placeholder="Any tag" @change="search(0)"><datalist id="tags"><option v-for="t in tags" :value="t"></option></datalist></label>
+ <button type="button" class="plain" @click="clear">Clear all</button>
+ </div>
+ <div class="filters" v-if="fieldNames.length">
+  <label>Processed field<select v-model="filters.field" @change="filters.value='';filters.comparison=filters.field?'equals':''"><option value="">Any field</option><option v-for="n in fieldNames">{{n}}</option></select></label>
+  <label v-if="filters.field">Match<select v-model="filters.comparison"><option value="equals">Equals</option><option value="contains">Contains</option><option value="greater">Greater than (number)</option><option value="less">Less than (number)</option></select></label>
+  <label v-if="filters.field">Value<input v-model.trim="filters.value" placeholder="Any saved value"></label>
+  <button v-if="filters.field" type="submit">Apply</button>
+ </div>
+ <div v-if="books.length" class="filters">
+  <label>Excel batch<select v-model="filters.book" @change="filters.kind='';search(0)"><option value="">All batches</option><option v-for="b in books" :value="b.id">{{b.name}} · {{b.created.slice(0,10)}}</option></select></label>
+  <label>Client code<input v-model.trim="filters.client" placeholder="Exact code" @change="search(0)"></label>
+  <label>Creation date<input v-model="filters.created" type="date" @change="search(0)"></label>
+ </div>
+ <details :open="!!filters.lifecycle"><summary class="muted">File status</summary><select aria-label="File status" v-model="filters.lifecycle" @change="search(0)"><option value="">All statuses</option><option v-for="s in states">{{s}}</option></select></details>
+</form>
+<p class="error" role="alert" v-if="error">{{error}}</p>
+<div v-else-if="!searched || busy || !total" class="empty" role="status">
+ <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg>
+ <h2>{{busy?'Searching…':searched?'No matching documents':'Find a document'}}</h2>
+ <p class="muted" v-if="!busy">{{searched?'Try another keyword or clear a filter.':'Enter a keyword, PO or SO number, or select a filter.'}}</p>
+</div>
+<section v-else aria-live="polite">
+ <div class="bar"><h2>{{total}} {{total===1?'result':'results'}}</h2><small>{{offset+1}}–{{offset+items.length}} of {{total}}</small></div>
+ <article class="result" v-for="item in items"><div class="row"><h3 class="grow">{{item.filename}}</h3><strong>{{item.type}}</strong><span class="badge" v-for="tag in item.tags">{{tag}}</span></div><p>{{item.excerpt}}</p>
+ <div class="row"><span class="badge" v-for="f in item.processed">{{f.name}} · {{f.value}}</span></div>
+ <p class="muted" v-for="c in item.classifications">{{[c.name,c.kind,c.client,c.created].filter(Boolean).join(' · ')}}</p>
+ <div class="row file-tools">
+  <button @click="viewFile(item.id,'document')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12-3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>View content</button>
+  <button @click="viewFile(item.id,'document','locations')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z M3 10h18"/></svg>File locations</button>
+ </div></article>
+ <div class="row" v-if="total>30"><button :disabled="!offset" @click="search(offset-30)">Previous</button><button :disabled="offset+30>=total" @click="search(offset+30)">Next</button></div>
+</section>

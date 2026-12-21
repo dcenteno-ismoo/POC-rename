@@ -18,15 +18,19 @@ import shutil
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from threading import Lock
 
 from . import config, lookup
-from .acquire import acquire
+from .acquire import CorruptedDocument, acquire
 from .categorize import find_category
 from .detect import detect
 from .extract import find_date
+from .filenames import matching_po, render_filename, template_for, validate_template
+from .references import rules
 from .record import get_record, sha256_file
 
 STAGE_PREFIX = {"Request For Quotation": "RFQ", "Purchase Order": "PO"}
+review_lock = Lock()
 
 
 @dataclass
@@ -51,6 +55,8 @@ class Result:
     error: str | None = None
     ms: int = 0
     upload_id: int | None = None
+    review_folder: str | None = None
+    filename_values: dict = field(default_factory=dict)
     text_preview: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -66,7 +72,8 @@ class NotRenamed(Exception):
 
 
 def process_file(src: Path, original_name: str, out_dir: Path, review_dir: Path,
-                 taken: dict[str, dict] | None = None, dry_run: bool = False) -> Result:
+                 taken: dict[str, dict] | None = None, dry_run: bool = False,
+                 related_po=matching_po) -> Result:
     """Never modifies `src`. Writes a renamed copy to out_dir, or the original to review_dir.
 
     `taken` remembers the names already used in this destination folder: name -> {original, held}.
@@ -91,16 +98,15 @@ def process_file(src: Path, original_name: str, out_dir: Path, review_dir: Path,
         if det.mismatch:
             r.warnings.append(f"extension says .{det.claimed_ext}, content is .{det.ext}")
         if det.path == "X":
+            r.review_folder = "Unknown"
             raise NotRenamed(f"File type not supported (.{det.ext or 'unknown'})")
-        if not lookup.sheet_exists():
-            raise NotRenamed(f"Lookup sheet file is missing ({config.LOOKUP_FILE.name})")
-
         acq = acquire(src, det)
         lines = acq.lines
         r.method, r.ocr_confidence = acq.method, acq.ocr_confidence
         r.warnings += acq.warnings
         r.text_preview = lines[:40]
         if not any(ln.strip() for ln in lines):
+            r.review_folder = "Unknown"
             raise NotRenamed("No text found in the file")
 
         dt = find_date(lines, acq.meta)
@@ -113,19 +119,34 @@ def process_file(src: Path, original_name: str, out_dir: Path, review_dir: Path,
             if dt.score < 1:
                 r.warnings.append("no date label found; used the first date in the file")
 
-        cat = find_category(lines)
+        configured = rules()['rules']
+        cat = find_category(lines, configured)
         if cat:
             r.category = {"name": cat.name, "keyword": cat.keyword, "evidence": cat.evidence,
                           "line": cat.line_no + 1, "also": cat.also}
+            if cat.name == "Mixed document":
+                r.review_folder = "Unknown"
+                raise NotRenamed("Multiple document headings found; category needs review")
             if cat.also:
                 r.warnings.append(f"also mentions: {', '.join(cat.also)}; "
                                   f"{'Proposal takes precedence' if cat.name == 'Request For Quotation' else 'used the one that appears first'}")
         else:
-            r.warnings.append("No category found (no Proposal, Purchase Order or Purchase Requisition text)")
+            r.review_folder = "Unknown"
+            raise NotRenamed("No document category matched")
 
         # ---- 3. Lookup sheet
+        template = template_for(cat.name, configured)
         try:
-            comp, others = lookup.find_client(lines)
+            variables = validate_template(template, cat.name) if template else []
+        except ValueError as exc:
+            raise NotRenamed(str(exc)) from exc
+        needs_lookup = not template or bool({'company', 'code'}.intersection(variables))
+        comp, others = None, []
+        try:
+            if needs_lookup:
+                if not lookup.sheet_exists():
+                    raise NotRenamed(f"Lookup sheet file is missing ({config.LOOKUP_FILE.name})")
+                comp, others = lookup.find_client(lines)
         except ValueError as e:
             raise NotRenamed(f"Lookup sheet cannot be read: {e}") from e
         if comp:
@@ -133,9 +154,9 @@ def process_file(src: Path, original_name: str, out_dir: Path, review_dir: Path,
                          "line": comp.line_no + 1}
             if others:
                 r.warnings.append(f"also mentions: {', '.join(others)}; used {comp.name}")
-            want = STAGE_PREFIX.get(cat.name) if cat else None
+            want = STAGE_PREFIX.get(r.category["name"])
             if want and not comp.code.startswith(want):
-                r.warnings.append(f"Document is a {cat.name}, but the lookup sheet code for {comp.name} "
+                r.warnings.append(f"Document is a {r.category['name']}, but the lookup sheet code for {comp.name} "
                                   f"is {comp.code}")
 
         # ---- 4. Three checks
@@ -143,19 +164,30 @@ def process_file(src: Path, original_name: str, out_dir: Path, review_dir: Path,
         in_sheet = comp is not None
         code_ok = bool(comp and config.CODE_FORMAT.fullmatch(comp.code))
         have_date = dt is not None
-        r.checks = {"code_format": code_ok if in_sheet else None, "found_in_lookup": in_sheet,
-                    "required_fields": have_date}
-        if not in_sheet:
+        r.checks = {"code_format": code_ok if in_sheet and (not template or 'code' in variables) else None,
+                    "found_in_lookup": in_sheet if needs_lookup else None,
+                    "required_fields": have_date if not template or any(
+                        token.partition(':')[0] == 'date' for token in variables) else None}
+        if needs_lookup and not in_sheet:
             reasons.append("Not found in lookup sheet")
-        elif not code_ok:
+        elif (not template or 'code' in variables) and not code_ok:
             reasons.append(f"Code '{comp.code}' in lookup sheet has the wrong format (must start with RFQ or PO)")
-        if not have_date:
+        if not template and not have_date:
             reasons.append("Date not found")
         if reasons:
             raise NotRenamed(*reasons)
 
         # ---- 5. Name clash?
-        name = f"{comp.code}_{dt.value.strftime(config.DATE_FORMAT_IN_NAME)}.{det.ext}"
+        if template:
+            sources = [{'id': str(i), 'text': '\n'.join(page.lines)} for i, page in enumerate(acq.pages)]
+            try:
+                name, r.filename_values = render_filename(
+                    template, cat.name, sources, det.ext, dt.value if dt else None,
+                    comp, configured, related_po)
+            except ValueError as exc:
+                raise NotRenamed(str(exc)) from exc
+        else:
+            name = f"{comp.code}_{dt.value.strftime(config.DATE_FORMAT_IN_NAME)}.{det.ext}"
         key = name.lower()
         holder = taken.get(key)
         if holder is None and not dry_run and (out_dir / name).exists():
@@ -183,7 +215,12 @@ def process_file(src: Path, original_name: str, out_dir: Path, review_dir: Path,
 
         # ---- 7. Update record
         rec.add(sha256=r.sha256, original_name=original_name, status="renamed", new_name=name,
-                category=cat.name if cat else None, batch=out_dir.name)
+                category=r.category["name"], batch=out_dir.name)
+    except CorruptedDocument as e:
+        r.review_folder = "Corrupted"
+        r.reason, r.reasons = str(e), [str(e)]
+        if not dry_run:
+            _to_review(src, original_name, review_dir, r, rec, out_dir.name)
     except NotRenamed as e:
         r.status, r.reasons, r.reason = "exception", e.reasons, "; ".join(e.reasons)
         if not dry_run:
@@ -199,10 +236,19 @@ def process_file(src: Path, original_name: str, out_dir: Path, review_dir: Path,
 
 
 def _to_review(src: Path, original_name: str, review_dir: Path, r: Result, rec, batch: str) -> None:
+    if r.review_folder:
+        review_dir /= r.review_folder
     review_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, review_dir / original_name)
-    (review_dir / (original_name + ".json")).write_text(json.dumps(r.to_dict(), indent=2, default=str),
-                                                          encoding="utf-8")
+    with review_lock:
+        target = review_dir / original_name
+        index = 2
+        while target.exists() or target.with_name(target.name + ".json").exists():
+            original = Path(original_name)
+            target = review_dir / f"{original.stem}_{index}{original.suffix}"
+            index += 1
+        shutil.copy2(src, target)
+        target.with_name(target.name + ".json").write_text(
+            json.dumps(r.to_dict(), indent=2, default=str), encoding="utf-8")
     if r.sha256:
         rec.add(sha256=r.sha256, original_name=original_name, status="exception", category=(r.category or {}).get("name"),
                 reason=r.reason, batch=batch)
